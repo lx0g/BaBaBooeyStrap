@@ -103,6 +103,33 @@ public class RobloxAuthServiceTests
     }
 
     [Fact]
+    public async Task ResolveShareLinkAsync_ParsesOwnerMetadata_FromPrivateServerInviteData()
+    {
+        var mockHandler = new MockHttpMessageHandler();
+        mockHandler.WhenPost("apis.roblox.com/sharelinks/v1/resolve-link")
+            .RespondWithJson(new
+            {
+                privateServerInviteData = new
+                {
+                    placeId = 2753915549L,
+                    universeId = 994732206L,
+                    linkCode = "vip_code_999",
+                    ownerUserId = 424242L,
+                    ownerName = "ServerOwnerDisplay"
+                }
+            });
+
+        using var service = new RobloxAuthService(mockHandler.ToHttpClient());
+        var resolved = await service.ResolveShareLinkAsync("test_cookie", "share_owner_1");
+
+        resolved.PlaceId.Should().Be(2753915549L);
+        resolved.UniverseId.Should().Be(994732206L);
+        resolved.LinkCode.Should().Be("vip_code_999");
+        resolved.OwnerUserId.Should().Be(424242L);
+        resolved.OwnerName.Should().Be("ServerOwnerDisplay");
+    }
+
+    [Fact]
     public async Task GetAvatarThumbnailUrlAsync_Success()
     {
         var mockHandler = new MockHttpMessageHandler();

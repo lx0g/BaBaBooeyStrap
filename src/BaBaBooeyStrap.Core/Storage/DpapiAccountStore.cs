@@ -60,6 +60,17 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
                 $"Refusing to modify account store because existing store '{FilePath}' failed to load: {LastLoadError}");
         }
 
+        if (account.IsPrimary)
+        {
+            foreach (var existing in list)
+            {
+                if (existing.Id != account.Id && !(account.UserId > 0 && existing.UserId == account.UserId))
+                {
+                    existing.IsPrimary = false;
+                }
+            }
+        }
+
         int idx = list.FindIndex(a => a.Id == account.Id || (account.UserId > 0 && a.UserId == account.UserId));
         if (idx >= 0)
         {
@@ -297,6 +308,7 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
         Notes = source.Notes,
         CreatedAt = source.CreatedAt,
         LastLaunchedAt = source.LastLaunchedAt,
+        IsPrimary = source.IsPrimary,
         RobloxSettings = source.RobloxSettings?.Clone()
     };
 

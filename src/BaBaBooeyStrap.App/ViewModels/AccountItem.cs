@@ -58,6 +58,7 @@ public sealed class AccountItem : ViewModelBase
     public string Username => Account.Username;
     public string DisplayName => Account.DisplayName;
     public long UserId => Account.UserId;
+    public bool IsPrimary => Account.IsPrimary;
 
     public string? AvatarUrl
     {
@@ -93,6 +94,11 @@ public sealed class AccountItem : ViewModelBase
         get
         {
             var loc = LocalizationService.Instance;
+            if (Account.IsPrimary)
+            {
+                return loc.GetString("Str_Accounts_SettingsPrimaryNative");
+            }
+
             if (Account.RobloxSettings is null)
             {
                 return loc.GetString("Str_Accounts_SettingsDefault");
@@ -326,6 +332,7 @@ public sealed class AccountItem : ViewModelBase
         OnPropertyChanged(nameof(Username));
         OnPropertyChanged(nameof(DisplayName));
         OnPropertyChanged(nameof(UserId));
+        OnPropertyChanged(nameof(IsPrimary));
         OnPropertyChanged(nameof(AvatarInitial));
         OnPropertyChanged(nameof(Notes));
         OnPropertyChanged(nameof(SettingsSummary));

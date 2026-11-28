@@ -146,6 +146,44 @@ public class DpapiAccountStoreTests : IDisposable
     }
 
     [Fact]
+    public void Upsert_IsPrimary_RoundTripsAndEnforcesSinglePrimaryAccount()
+    {
+        var store = new DpapiAccountStore(_storeFile);
+
+        var first = new RobloxAccount
+        {
+            Id = Guid.NewGuid(),
+            Username = "FirstMain",
+            UserId = 1001,
+            Cookie = "c1",
+            IsPrimary = true
+        };
+        var second = new RobloxAccount
+        {
+            Id = Guid.NewGuid(),
+            Username = "SecondMain",
+            UserId = 1002,
+            Cookie = "c2",
+            IsPrimary = false
+        };
+
+        store.Upsert(first);
+        store.Upsert(second);
+
+        var loaded = store.LoadAll();
+        loaded.First(a => a.Id == first.Id).IsPrimary.Should().BeTrue();
+        loaded.First(a => a.Id == second.Id).IsPrimary.Should().BeFalse();
+
+        // Promoting second must clear first
+        second.IsPrimary = true;
+        store.Upsert(second);
+
+        loaded = store.LoadAll();
+        loaded.First(a => a.Id == first.Id).IsPrimary.Should().BeFalse();
+        loaded.First(a => a.Id == second.Id).IsPrimary.Should().BeTrue();
+    }
+
+    [Fact]
     public void Delete_RemovesAccountSuccessfully()
     {
         var store = new DpapiAccountStore(_storeFile);

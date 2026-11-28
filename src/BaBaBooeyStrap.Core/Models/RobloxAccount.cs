@@ -10,5 +10,6 @@ public sealed class RobloxAccount
     public string Notes { get; set; } = string.Empty;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastLaunchedAt { get; set; }
+    public bool IsPrimary { get; set; }
     public RobloxClientSettingsProfile? RobloxSettings { get; set; }
 }

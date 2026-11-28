@@ -301,6 +301,12 @@
                                            Padding="7,4"
                                            Margin="0,2,5,2"
                                            Click="BatchAfkPreset_Click"/>
+                                <ui:Button Content="{DynamicResource Str_Accounts_SetPrimary}"
+                                           ToolTip="{DynamicResource Str_Accounts_SetPrimaryTip}"
+                                           IsEnabled="{Binding AccountManagement.IsNotLaunching}"
+                                           Padding="7,4"
+                                           Margin="0,2,5,2"
+                                           Click="SetPrimary_Click"/>
                                 <ui:Button Content="{DynamicResource Str_Accounts_EditSettings}"
                                            IsEnabled="{Binding AccountManagement.IsNotLaunching}"
                                            Padding="7,4"
@@ -458,6 +464,9 @@
                                     <MenuItem x:Name="CtxLaunchAccount"
                                               Header="{DynamicResource Str_Accounts_CtxLaunch}"
                                               Click="LaunchSelected_Click"/>
+                                    <MenuItem x:Name="CtxTogglePrimary"
+                                              Header="{DynamicResource Str_Accounts_CtxSetPrimary}"
+                                              Click="SetPrimary_Click"/>
                                     <MenuItem x:Name="CtxEditSettings"
                                               Header="{DynamicResource Str_Accounts_CtxEditSettings}"
                                               Click="EditSettings_Click"/>
@@ -524,6 +533,20 @@
                                                            VerticalAlignment="Center"
                                                            TextTrimming="CharacterEllipsis"
                                                            Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                                <Border Visibility="{Binding IsPrimary, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                        CornerRadius="4"
+                                                        Padding="5,1"
+                                                        Margin="6,0,0,0"
+                                                        VerticalAlignment="Center"
+                                                        Background="#33F59E0B"
+                                                        BorderBrush="#FFF59E0B"
+                                                        BorderThickness="1"
+                                                        ToolTip="{DynamicResource Str_Accounts_PrimaryBadgeTip}">
+                                                    <TextBlock Text="{DynamicResource Str_Accounts_PrimaryBadge}"
+                                                               FontSize="10.5"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="#FFF59E0B"/>
+                                                </Border>
                                             </StackPanel>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
@@ -647,26 +670,49 @@
                                     <ComboBox.ItemTemplate>
                                         <DataTemplate>
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                <Border Width="20"
-                                                        Height="20"
-                                                        ClipToBounds="True"
-                                                        Margin="0,0,8,0"
-                                                        Background="{DynamicResource ControlFillColorDefaultBrush}">
-                                                    <Border.Style>
-                                                        <Style TargetType="Border">
-                                                            <Setter Property="CornerRadius" Value="4"/>
+                                                <Grid Width="24"
+                                                      Height="22"
+                                                      Margin="0,0,8,0">
+                                                    <Grid.Style>
+                                                        <Style TargetType="Grid">
                                                             <Style.Triggers>
                                                                 <DataTrigger Binding="{Binding ThumbnailUrl}" Value="{x:Null}">
                                                                     <Setter Property="Visibility" Value="Collapsed"/>
                                                                 </DataTrigger>
-                                                                <DataTrigger Binding="{Binding IsUserTarget}" Value="True">
-                                                                    <Setter Property="CornerRadius" Value="10"/>
-                                                                </DataTrigger>
                                                             </Style.Triggers>
                                                         </Style>
-                                                    </Border.Style>
-                                                    <Image Source="{Binding ThumbnailUrl}" Stretch="UniformToFill"/>
-                                                </Border>
+                                                    </Grid.Style>
+                                                    <Border Width="20"
+                                                            Height="20"
+                                                            HorizontalAlignment="Left"
+                                                            VerticalAlignment="Top"
+                                                            ClipToBounds="True"
+                                                            Background="{DynamicResource ControlFillColorDefaultBrush}">
+                                                        <Border.Style>
+                                                            <Style TargetType="Border">
+                                                                <Setter Property="CornerRadius" Value="4"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsUserTarget}" Value="True">
+                                                                        <Setter Property="CornerRadius" Value="10"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </Border.Style>
+                                                        <Image Source="{Binding ThumbnailUrl}" Stretch="UniformToFill"/>
+                                                    </Border>
+                                                    <Border Width="12"
+                                                            Height="12"
+                                                            CornerRadius="6"
+                                                            HorizontalAlignment="Right"
+                                                            VerticalAlignment="Bottom"
+                                                            ClipToBounds="True"
+                                                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                                            BorderBrush="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                                            BorderThickness="1.5"
+                                                            Visibility="{Binding HasOwnerAvatar, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                        <Image Source="{Binding OwnerAvatarUrl}" Stretch="UniformToFill"/>
+                                                    </Border>
+                                                </Grid>
                                                 <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                                             </StackPanel>
                                         </DataTemplate>
@@ -740,24 +786,42 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Border Grid.Column="0"
-                                            Width="40"
-                                            Height="40"
-                                            ClipToBounds="True"
-                                            Margin="0,0,10,0"
-                                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="CornerRadius" Value="6"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding AccountManagement.IsResolvedPreviewCircular}" Value="True">
-                                                        <Setter Property="CornerRadius" Value="20"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
-                                        <Image Source="{Binding AccountManagement.ResolvedGameThumbnailUrl}" Stretch="UniformToFill"/>
-                                    </Border>
+                                    <Grid Grid.Column="0"
+                                          Width="44"
+                                          Height="44"
+                                          Margin="0,0,10,0">
+                                        <Border Width="40"
+                                                Height="40"
+                                                HorizontalAlignment="Left"
+                                                VerticalAlignment="Top"
+                                                ClipToBounds="True"
+                                                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="CornerRadius" Value="6"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding AccountManagement.IsResolvedPreviewCircular}" Value="True">
+                                                            <Setter Property="CornerRadius" Value="20"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <Image Source="{Binding AccountManagement.ResolvedGameThumbnailUrl}" Stretch="UniformToFill"/>
+                                        </Border>
+                                        <Border Width="20"
+                                                Height="20"
+                                                CornerRadius="10"
+                                                HorizontalAlignment="Right"
+                                                VerticalAlignment="Bottom"
+                                                ClipToBounds="True"
+                                                Background="{DynamicResource ControlFillColorDefaultBrush}"
+                                                BorderBrush="{DynamicResource ControlFillColorDefaultBrush}"
+                                                BorderThickness="2"
+                                                ToolTip="{Binding AccountManagement.ResolvedOwnerName}"
+                                                Visibility="{Binding AccountManagement.HasResolvedOwnerAvatar, Converter={StaticResource BoolToVisibilityConverter}}">
+                                            <Image Source="{Binding AccountManagement.ResolvedOwnerAvatarUrl}" Stretch="UniformToFill"/>
+                                        </Border>
+                                    </Grid>
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="{Binding AccountManagement.ResolvedGameName}"
                                                    FontWeight="SemiBold"

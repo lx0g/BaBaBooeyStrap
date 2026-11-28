@@ -157,6 +157,77 @@ public sealed class Bootstrapper_GlobalSettingsGuardTests : IDisposable
         _manager.ReadOnlyLocked.Should().BeFalse();
     }
 
+    [Fact]
+    public async Task PrimaryAccount_KeepsSettingsWritable_PreservesInGameEdits_AndReengagesReadOnlyWhenPrimaryExits()
+    {
+        const int altPid1 = 5001;
+        const int altPid2 = 5002;
+        const int primaryPid = 5100;
+        var livePids = new List<int> { altPid1 };
+        using var guard = new GlobalSettingsGuard(_manager, _tempDir, () => livePids.ToArray());
+
+        // 1. Launch alt -> ReadOnly protection active
+        await using (await guard.BeginLaunchSessionAsync())
+        {
+            guard.EnsureBackupCaptured();
+            guard.RestoreOriginalAndProtect([altPid1], enableReadOnlyProtection: true, primaryPids: null);
+        }
+
+        _manager.ReadOnlyLocked.Should().BeTrue();
+        guard.IsProtectionActive.Should().BeTrue();
+        guard.IsPrimaryAccountActive.Should().BeFalse();
+
+        // 2. Launch primary alongside alt -> ReadOnly lock must be lifted
+        livePids.Add(primaryPid);
+        await using (await guard.BeginLaunchSessionAsync())
+        {
+            guard.EnsureBackupCaptured();
+            guard.RestoreOriginalAndProtect([altPid1], enableReadOnlyProtection: true, primaryPids: [primaryPid]);
+        }
+
+        _manager.ReadOnlyLocked.Should().BeFalse();
+        guard.IsPrimaryAccountActive.Should().BeTrue();
+        guard.IsProtectionActive.Should().BeFalse();
+
+        // 3. Primary changes in-game FPS setting to 144 directly in GlobalBasicSettings_13.xml
+        _manager.Load();
+        _manager.FramerateCap = 144;
+        _manager.Save();
+
+        // 4. Launch second alt with AFK override (FPS 30): must preserve 144 as baseline and keep file writable
+        livePids.Add(altPid2);
+        await using (await guard.BeginLaunchSessionAsync())
+        {
+            guard.EnsureBackupCaptured();
+            guard.ApplyProfileForLaunch(RobloxClientSettingsProfile.CreateAfkLowPerfPreset());
+
+            _manager.Load();
+            _manager.FramerateCap.Should().Be(30);
+
+            guard.RestoreOriginalAndProtect([altPid2], enableReadOnlyProtection: true, primaryPids: [primaryPid]);
+        }
+
+        _manager.Load();
+        _manager.FramerateCap.Should().Be(144);
+        _manager.ReadOnlyLocked.Should().BeFalse();
+
+        // 5. Primary updates setting again to 165 then exits while alts are still running
+        _manager.FramerateCap = 165;
+        _manager.Save();
+
+        livePids.Remove(primaryPid);
+        await WaitUntilAsync(() => !guard.IsPrimaryAccountActive && _manager.ReadOnlyLocked, TimeSpan.FromSeconds(3));
+        guard.IsProtectionActive.Should().BeTrue();
+
+        // 6. Remaining alts exit -> ReadOnly lifted and primary's 165 setting stays saved
+        livePids.Clear();
+        await WaitUntilAsync(() => !guard.IsProtectionActive && !File.Exists(Path.Combine(_tempDir, "global_settings_guard.json")), TimeSpan.FromSeconds(3));
+
+        _manager.ReadOnlyLocked.Should().BeFalse();
+        _manager.Load();
+        _manager.FramerateCap.Should().Be(165);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;

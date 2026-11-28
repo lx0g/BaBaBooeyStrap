@@ -17,12 +17,15 @@ public sealed class GlobalSettingsGuardState
     public bool ProfileCurrentlyApplied { get; set; }
     public List<int> ProtectedPids { get; set; } = [];
     public List<ProtectedProcessIdentity> ProtectedProcesses { get; set; } = [];
+    public List<int> PrimaryPids { get; set; } = [];
+    public List<ProtectedProcessIdentity> PrimaryProcesses { get; set; } = [];
     public DateTimeOffset CapturedAtUtc { get; set; }
 }
 
 public interface IGlobalSettingsGuard : IDisposable
 {
     bool IsProtectionActive { get; }
+    bool IsPrimaryAccountActive => false;
     IReadOnlyCollection<int> ProtectedPids { get; }
 
     void RecoverOnStartup();
@@ -30,6 +33,8 @@ public interface IGlobalSettingsGuard : IDisposable
     void EnsureBackupCaptured();
     void ApplyProfileForLaunch(RobloxClientSettingsProfile profile);
     void RestoreOriginalAndProtect(IEnumerable<int> pidsToProtect, bool enableReadOnlyProtection);
+    void RestoreOriginalAndProtect(IEnumerable<int> pidsToProtect, bool enableReadOnlyProtection, IEnumerable<int>? primaryPids) =>
+        RestoreOriginalAndProtect(pidsToProtect, enableReadOnlyProtection);
     void UpdateOriginalContentFromCurrentFile();
     void RefreshProtectedPids();
 }
@@ -73,7 +78,18 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
         {
             lock (_stateLock)
             {
-                return _state is { ProtectedPids.Count: > 0 } && _globalSettingsManager.ReadOnlyLocked;
+                return _state is { ProtectedPids.Count: > 0, PrimaryPids.Count: 0 } && _globalSettingsManager.ReadOnlyLocked;
+            }
+        }
+    }
+
+    public bool IsPrimaryAccountActive
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _state is { PrimaryPids.Count: > 0 };
             }
         }
     }
@@ -109,16 +125,20 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
 
             PruneDeadPidsLocked();
 
-            if (_state.ProtectedPids.Count > 0)
+            if (_state.PrimaryPids.Count > 0 || _state.ProtectedPids.Count > 0)
             {
-                if (File.Exists(_globalSettingsManager.FilePath))
+                if (_state.PrimaryPids.Count > 0)
+                {
+                    SetReadOnlySafely(false);
+                }
+                else if (File.Exists(_globalSettingsManager.FilePath))
                 {
                     SetReadOnlySafely(true);
                 }
 
                 PersistStateLocked();
                 StartMonitoringMissingPidsLocked();
-                _logger.Info("GlobalSettingsGuard", $"Resumed settings ReadOnly protection for {_state.ProtectedPids.Count} running Roblox client(s).");
+                _logger.Info("GlobalSettingsGuard", $"Resumed settings guard for {_state.PrimaryPids.Count} primary and {_state.ProtectedPids.Count} protected Roblox client(s).");
             }
             else
             {
@@ -206,7 +226,13 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
             if (_disposed) return;
 
             EnsureBackupCapturedLocked();
-            _state!.ProfileCurrentlyApplied = true;
+            if (!_state!.ProfileCurrentlyApplied && _state.PrimaryPids.Count > 0)
+            {
+                var latestBackup = _globalSettingsManager.CaptureBackupState();
+                _state.OriginalExisted = latestBackup.Existed;
+                _state.OriginalContent = latestBackup.Content;
+            }
+            _state.ProfileCurrentlyApplied = true;
             PersistStateLocked();
 
             try
@@ -231,7 +257,10 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
         }
     }
 
-    public void RestoreOriginalAndProtect(IEnumerable<int> pidsToProtect, bool enableReadOnlyProtection)
+    public void RestoreOriginalAndProtect(IEnumerable<int> pidsToProtect, bool enableReadOnlyProtection) =>
+        RestoreOriginalAndProtect(pidsToProtect, enableReadOnlyProtection, null);
+
+    public void RestoreOriginalAndProtect(IEnumerable<int> pidsToProtect, bool enableReadOnlyProtection, IEnumerable<int>? primaryPids)
     {
         ArgumentNullException.ThrowIfNull(pidsToProtect);
 
@@ -245,32 +274,33 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
                 _state.ProfileCurrentlyApplied = false;
             }
 
+            var primaryPidList = primaryPids?.Where(static p => p > 0).Distinct().ToList();
+            if (primaryPidList is { Count: > 0 })
+            {
+                EnsureBackupCapturedLocked();
+                RegisterAlivePidsLocked(primaryPidList, _state!.PrimaryProcesses);
+                var activePrimarySet = _state.PrimaryProcesses.Select(static p => p.Pid).ToHashSet();
+                _state.ProtectedProcesses.RemoveAll(p => activePrimarySet.Contains(p.Pid));
+            }
+
             if (enableReadOnlyProtection)
             {
                 EnsureBackupCapturedLocked();
-                foreach (int pid in pidsToProtect)
-                {
-                    if (pid <= 0 || _state!.ProtectedProcesses.Any(p => p.Pid == pid))
-                    {
-                        continue;
-                    }
+                var primarySet = _state!.PrimaryProcesses.Select(static p => p.Pid).ToHashSet();
+                RegisterAlivePidsLocked(pidsToProtect, _state.ProtectedProcesses, primarySet);
+            }
 
-                    if (_customRunningPidsProvider is not null)
-                    {
-                        if (_customRunningPidsProvider().Contains(pid))
-                        {
-                            _state.ProtectedProcesses.Add(new ProtectedProcessIdentity(pid, null, null));
-                        }
-                    }
-                    else if (TryReadRealProcessIdentity(pid, out var identity))
-                    {
-                        _state.ProtectedProcesses.Add(identity);
-                    }
-                }
-
+            if (_state is not null)
+            {
                 PruneDeadPidsLocked();
 
-                if (_state!.ProtectedPids.Count > 0)
+                if (_state.PrimaryPids.Count > 0)
+                {
+                    SetReadOnlySafely(false);
+                    PersistStateLocked();
+                    StartMonitoringMissingPidsLocked();
+                }
+                else if (_state.ProtectedPids.Count > 0)
                 {
                     if (File.Exists(_globalSettingsManager.FilePath))
                     {
@@ -285,21 +315,33 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
                     ReleaseProtectionIfIdleLocked();
                 }
             }
-            else if (_state is not null)
+        }
+    }
+
+    private void RegisterAlivePidsLocked(
+        IEnumerable<int> pids,
+        List<ProtectedProcessIdentity> targetList,
+        HashSet<int>? excludePids = null)
+    {
+        foreach (int pid in pids)
+        {
+            if (pid <= 0 ||
+                (excludePids != null && excludePids.Contains(pid)) ||
+                targetList.Any(p => p.Pid == pid))
             {
-                PruneDeadPidsLocked();
-                if (_state.ProtectedPids.Count > 0)
+                continue;
+            }
+
+            if (_customRunningPidsProvider is not null)
+            {
+                if (_customRunningPidsProvider().Contains(pid))
                 {
-                    if (File.Exists(_globalSettingsManager.FilePath))
-                    {
-                        SetReadOnlySafely(true);
-                    }
-                    PersistStateLocked();
+                    targetList.Add(new ProtectedProcessIdentity(pid, null, null));
                 }
-                else
-                {
-                    ReleaseProtectionIfIdleLocked();
-                }
+            }
+            else if (TryReadRealProcessIdentity(pid, out var identity))
+            {
+                targetList.Add(identity);
             }
         }
     }
@@ -327,7 +369,7 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
             if (_disposed || _state is null) return;
 
             PruneDeadPidsLocked();
-            if (_state.ProtectedPids.Count == 0 && !_state.ProfileCurrentlyApplied && _activeSessionCount == 0)
+            if (_state.ProtectedPids.Count == 0 && _state.PrimaryPids.Count == 0 && !_state.ProfileCurrentlyApplied && _activeSessionCount == 0)
             {
                 ReleaseProtectionAndDeleteStateLocked();
             }
@@ -380,7 +422,7 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
                 if (!_disposed && _state is not null)
                 {
                     PruneDeadPidsLocked();
-                    if (_state.ProtectedPids.Count == 0 && !_state.ProfileCurrentlyApplied && _activeSessionCount == 0)
+                    if (_state.ProtectedPids.Count == 0 && _state.PrimaryPids.Count == 0 && !_state.ProfileCurrentlyApplied && _activeSessionCount == 0)
                     {
                         ReleaseProtectionAndDeleteStateLocked();
                     }
@@ -431,7 +473,7 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
     private void ReleaseProtectionIfIdleLocked()
     {
         if (_state is null) return;
-        if (_state.ProtectedPids.Count == 0 && !_state.ProfileCurrentlyApplied && _activeSessionCount <= 1)
+        if (_state.ProtectedPids.Count == 0 && _state.PrimaryPids.Count == 0 && !_state.ProfileCurrentlyApplied && _activeSessionCount <= 1)
         {
             // If called inside active session before Dispose, keep state until EndLaunchSession unless _activeSessionCount == 0
             if (_activeSessionCount == 0)
@@ -475,25 +517,30 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
         if (_state is null) return;
 
         NormalizeStateCollectionsLocked(_state);
-        if (_state.ProtectedProcesses.Count == 0) return;
+        if (_state.ProtectedProcesses.Count == 0 && _state.PrimaryProcesses.Count == 0) return;
 
         var aliveSet = GetAlivePidSet();
         if (aliveSet is not null)
         {
             _state.ProtectedProcesses.RemoveAll(p => !aliveSet.Contains(p.Pid));
+            _state.PrimaryProcesses.RemoveAll(p => !aliveSet.Contains(p.Pid));
         }
         else
         {
             _state.ProtectedProcesses.RemoveAll(p => !IsRealProcessAlive(p));
+            _state.PrimaryProcesses.RemoveAll(p => !IsRealProcessAlive(p));
         }
 
         _state.ProtectedPids = _state.ProtectedProcesses.Select(p => p.Pid).Distinct().ToList();
+        _state.PrimaryPids = _state.PrimaryProcesses.Select(p => p.Pid).Distinct().ToList();
     }
 
     private static void NormalizeStateCollectionsLocked(GlobalSettingsGuardState state)
     {
         state.ProtectedProcesses ??= [];
         state.ProtectedPids ??= [];
+        state.PrimaryProcesses ??= [];
+        state.PrimaryPids ??= [];
 
         if (state.ProtectedProcesses.Count == 0 && state.ProtectedPids.Count > 0)
         {
@@ -503,7 +550,16 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
             }
         }
 
+        if (state.PrimaryProcesses.Count == 0 && state.PrimaryPids.Count > 0)
+        {
+            foreach (int pid in state.PrimaryPids.Where(p => p > 0).Distinct())
+            {
+                state.PrimaryProcesses.Add(new ProtectedProcessIdentity(pid, null, null));
+            }
+        }
+
         state.ProtectedPids = state.ProtectedProcesses.Select(p => p.Pid).Where(p => p > 0).Distinct().ToList();
+        state.PrimaryPids = state.PrimaryProcesses.Select(p => p.Pid).Where(p => p > 0).Distinct().ToList();
     }
 
     private HashSet<int>? GetAlivePidSet()
@@ -572,7 +628,7 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
         if (_state is null) return;
 
         NormalizeStateCollectionsLocked(_state);
-        foreach (var entry in _state.ProtectedProcesses)
+        foreach (var entry in _state.ProtectedProcesses.Concat(_state.PrimaryProcesses))
         {
             if (_monitoredPids.ContainsKey(entry.Pid)) continue;
 
@@ -630,13 +686,27 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
 
             try
             {
+                bool wasPrimary = _state.PrimaryProcesses.RemoveAll(p => p.Pid == entry.Pid) > 0;
                 _state.ProtectedProcesses.RemoveAll(p => p.Pid == entry.Pid);
                 PruneDeadPidsLocked();
 
-                if (_state.ProtectedPids.Count == 0 && !_state.ProfileCurrentlyApplied && _activeSessionCount == 0)
+                if (wasPrimary && _state.PrimaryPids.Count == 0 && !_state.ProfileCurrentlyApplied)
+                {
+                    var latestBackup = _globalSettingsManager.CaptureBackupState();
+                    _state.OriginalExisted = latestBackup.Existed;
+                    _state.OriginalContent = latestBackup.Content;
+
+                    if (_state.ProtectedPids.Count > 0 && File.Exists(_globalSettingsManager.FilePath))
+                    {
+                        SetReadOnlySafely(true);
+                        _logger.Info("GlobalSettingsGuard", "Primary Roblox account exited; captured latest settings and re-enabled ReadOnly protection for remaining alt client(s).");
+                    }
+                }
+
+                if (_state.ProtectedPids.Count == 0 && _state.PrimaryPids.Count == 0 && !_state.ProfileCurrentlyApplied && _activeSessionCount == 0)
                 {
                     ReleaseProtectionAndDeleteStateLocked();
-                    _logger.Info("GlobalSettingsGuard", "All protected Roblox instances exited; lifted temporary ReadOnly lock on GlobalBasicSettings_13.xml.");
+                    _logger.Info("GlobalSettingsGuard", "All tracked Roblox instances exited; lifted temporary ReadOnly lock on GlobalBasicSettings_13.xml.");
                 }
                 else
                 {

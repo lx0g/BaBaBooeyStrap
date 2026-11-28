@@ -13,12 +13,6 @@
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <ApplicationIcon>Resources\Icons\BaBaBooeyStrap.ico</ApplicationIcon>
 
-    <Version>1.2.6</Version>
-    <AssemblyVersion>1.2.6.0</AssemblyVersion>
-    <FileVersion>1.2.6.0</FileVersion>
-    <Product>BaBaBooeyStrap</Product>
-    <Company>BaBaBooeyStrap</Company>
-    <Authors>BaBaBooeyStrap</Authors>
     <Description>Daily production Roblox bootstrapper with Fishstrap features and preemptive multi-instance engine</Description>
   </PropertyGroup>
 

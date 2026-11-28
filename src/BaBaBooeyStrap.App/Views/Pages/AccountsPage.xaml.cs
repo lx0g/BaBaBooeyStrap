@@ -461,6 +461,32 @@ public partial class AccountsPage : Page
     private void EditSettings_Click(object sender, RoutedEventArgs e) =>
         RunSafe("AccountsPage.EditSettings", OpenSettingsForSelectedAccount);
 
+    private void SetPrimary_Click(object sender, RoutedEventArgs e) =>
+        RunSafe("AccountsPage.SetPrimary", () =>
+        {
+            if (ViewModel == null || ViewModel.AccountManagement.IsLaunching) return;
+
+            if (ViewModel.AccountManagement.SelectedAccountItem is not AccountItem selected)
+            {
+                ViewModel.AccountManagement.TogglePrimaryAccount(null);
+                return;
+            }
+
+            bool clearOverrides = false;
+            if (!selected.IsPrimary && selected.Account.RobloxSettings?.HasOverrides == true)
+            {
+                clearOverrides = FluentDialogService.ShowConfirm(
+                    LocalizationService.Instance.GetString("Str_Accounts_PrimaryClearOverridesTitle"),
+                    LocalizationService.Instance.Format(
+                        "Str_Accounts_PrimaryClearOverridesMessageFormat",
+                        selected.Username,
+                        selected.SettingsSummary),
+                    owner: Window.GetWindow(this));
+            }
+
+            ViewModel.AccountManagement.TogglePrimaryAccount(selected, clearOverrides);
+        });
+
     private void SelectAll_Click(object sender, RoutedEventArgs e) =>
         RunSafe("AccountsPage.SelectAll", () => ViewModel?.AccountManagement.ToggleSelectAllAccounts());
 
@@ -646,6 +672,9 @@ public partial class AccountsPage : Page
         CtxWindowSeparator.Visibility = windowActionVisibility;
 
         CtxLaunchAccount.IsEnabled = hasSelection && notLaunching;
+        CtxTogglePrimary.Header = LocalizationService.Instance.GetString(
+            selected?.IsPrimary == true ? "Str_Accounts_CtxUnsetPrimary" : "Str_Accounts_CtxSetPrimary");
+        CtxTogglePrimary.IsEnabled = hasSelection && notLaunching;
         CtxEditSettings.IsEnabled = hasSelection && notLaunching;
         CtxUpdateCookie.IsEnabled = hasSelection && notLaunching;
         CtxVerifyCookie.IsEnabled = hasSelection && notVerifying;

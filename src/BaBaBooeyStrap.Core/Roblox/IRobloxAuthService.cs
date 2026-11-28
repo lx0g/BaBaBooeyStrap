@@ -1,7 +1,7 @@
 namespace BaBaBooeyStrap.Core.Roblox;
 
 public sealed record AuthenticatedUser(long Id, string Name, string DisplayName);
-public sealed record ResolvedShareLink(long PlaceId, string LinkCode);
+public sealed record ResolvedShareLink(long PlaceId, string LinkCode, long? OwnerUserId = null, string? OwnerName = null, long? UniverseId = null);
 public sealed record RobloxGameInfo(long PlaceId, long UniverseId, string Name, string? ThumbnailUrl);
 public sealed record RobloxUserPresence(
     long UserId,

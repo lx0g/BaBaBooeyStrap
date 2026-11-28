@@ -166,6 +166,11 @@ public sealed class RobloxAuthService : IRobloxAuthService
 
         long placeId = TryGetOptionalInt64(root, "placeId") ?? 0;
         string? linkCode = TryGetOptionalNonEmptyString(root, "linkCode");
+        long? ownerUserId = TryGetOptionalInt64(root, "ownerUserId") ?? TryGetOptionalInt64(root, "ownerId");
+        string? ownerName = TryGetOptionalNonEmptyString(root, "ownerName")
+            ?? TryGetOptionalNonEmptyString(root, "ownerDisplayName")
+            ?? TryGetOptionalNonEmptyString(root, "ownerUsername");
+        long? universeId = TryGetOptionalInt64(root, "universeId");
 
         // Support nested privateServerInviteData object
         if (root.TryGetProperty("privateServerInviteData", out var inviteData) &&
@@ -183,6 +188,28 @@ public sealed class RobloxAuthService : IRobloxAuthService
             {
                 linkCode = nestedCode;
             }
+
+            long? nestedOwnerId = TryGetOptionalInt64(inviteData, "ownerUserId")
+                ?? TryGetOptionalInt64(inviteData, "ownerId");
+            string? nestedOwnerName = TryGetOptionalNonEmptyString(inviteData, "ownerName")
+                ?? TryGetOptionalNonEmptyString(inviteData, "ownerDisplayName")
+                ?? TryGetOptionalNonEmptyString(inviteData, "ownerUsername");
+
+            if (inviteData.TryGetProperty("owner", out var ownerObj) && ownerObj.ValueKind == JsonValueKind.Object)
+            {
+                nestedOwnerId ??= TryGetOptionalInt64(ownerObj, "id") ?? TryGetOptionalInt64(ownerObj, "userId");
+                nestedOwnerName ??= TryGetOptionalNonEmptyString(ownerObj, "displayName")
+                    ?? TryGetOptionalNonEmptyString(ownerObj, "name")
+                    ?? TryGetOptionalNonEmptyString(ownerObj, "username");
+            }
+
+            ownerUserId ??= nestedOwnerId;
+            if (string.IsNullOrWhiteSpace(ownerName) && !string.IsNullOrWhiteSpace(nestedOwnerName))
+            {
+                ownerName = nestedOwnerName;
+            }
+
+            universeId ??= TryGetOptionalInt64(inviteData, "universeId");
         }
 
         if (placeId <= 0 || string.IsNullOrWhiteSpace(linkCode))
@@ -190,7 +217,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
             throw new RobloxApiException(HttpStatusCode.OK, "Failed to parse placeId or linkCode from share link response.", TruncateErrorBody(json));
         }
 
-        return new ResolvedShareLink(placeId, linkCode);
+        return new ResolvedShareLink(placeId, linkCode, ownerUserId, ownerName, universeId);
     }
 
     public async Task<string?> GetAvatarThumbnailUrlAsync(long userId, string size = "150x150", bool isCircular = true, CancellationToken ct = default)

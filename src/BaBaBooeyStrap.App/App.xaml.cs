@@ -544,8 +544,8 @@ public partial class App : Application
 
         IAsyncDisposable? guardSession = null;
         var pidsToProtect = new HashSet<int>();
+        var primaryPids = new HashSet<int>();
         bool shouldProtect = false;
-        bool launchSucceeded = false;
 
         try
         {
@@ -558,8 +558,12 @@ public partial class App : Application
             var parsedTarget = RobloxLauncher.ParseTargetInput(effectiveTarget);
 
             var previousPids = orchestrator.ProcessSupervisor.CaptureRunningClientPids();
-            bool hasOverride = account.RobloxSettings?.HasOverrides == true;
-            shouldProtect = hasOverride || (effectiveMultiInstance && previousPids.Count > 0);
+            bool isPrimary = account.IsPrimary;
+            bool hasOverride = !isPrimary && account.RobloxSettings?.HasOverrides == true;
+            shouldProtect = hasOverride ||
+                            isPrimary ||
+                            (effectiveMultiInstance && previousPids.Count > 0) ||
+                            (globalSettingsGuard?.IsProtectionActive == true);
 
             if (shouldProtect && globalSettingsGuard != null)
             {
@@ -591,7 +595,6 @@ public partial class App : Application
 
             if (result.Success)
             {
-                launchSucceeded = true;
                 var launchedAt = DateTimeOffset.UtcNow;
                 account.LastLaunchedAt = launchedAt;
                 accountStore.UpdateLastLaunchedAt(account.Id, launchedAt);
@@ -599,7 +602,14 @@ public partial class App : Application
 
                 if (result.ProcessId.HasValue)
                 {
-                    pidsToProtect.Add(result.ProcessId.Value);
+                    if (isPrimary)
+                    {
+                        primaryPids.Add(result.ProcessId.Value);
+                    }
+                    else
+                    {
+                        pidsToProtect.Add(result.ProcessId.Value);
+                    }
                 }
 
                 if (shouldProtect)
@@ -609,7 +619,14 @@ public partial class App : Application
                         ct: cts.Token);
                     if (waitResult.ProcessId.HasValue)
                     {
-                        pidsToProtect.Add(waitResult.ProcessId.Value);
+                        if (isPrimary)
+                        {
+                            primaryPids.Add(waitResult.ProcessId.Value);
+                        }
+                        else
+                        {
+                            pidsToProtect.Add(waitResult.ProcessId.Value);
+                        }
                     }
 
                     if (hasOverride)
@@ -658,7 +675,8 @@ public partial class App : Application
                 {
                     globalSettingsGuard.RestoreOriginalAndProtect(
                         pidsToProtect,
-                        enableReadOnlyProtection: shouldProtect && (launchSucceeded || pidsToProtect.Count > 0));
+                        enableReadOnlyProtection: shouldProtect && pidsToProtect.Count > 0,
+                        primaryPids: primaryPids);
                 }
                 catch { }
             }

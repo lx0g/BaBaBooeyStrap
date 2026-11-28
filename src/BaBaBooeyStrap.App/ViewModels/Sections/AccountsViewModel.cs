@@ -47,11 +47,17 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         string DisplayName,
         string? AvatarUrl,
         string? FormattedLabel = null);
+    private sealed record PrivateServerPreviewInfo(
+        RobloxGameInfo GameInfo,
+        long? OwnerUserId,
+        string? OwnerName,
+        string? OwnerAvatarUrl);
 
     private readonly object _activityLogLock = new();
     private readonly Queue<string> _activityLogLines = new();
     private readonly StringBuilder _activityLogBuilder = new();
     private readonly ConcurrentDictionary<long, RobloxGameInfo?> _gameInfoCache = new();
+    private readonly ConcurrentDictionary<string, PrivateServerPreviewInfo> _shareLinkPreviewCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<long, string> _avatarUrlCache = new();
     private readonly ConcurrentDictionary<string, UserPreviewInfo> _userPreviewCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly EventHandler<IReadOnlyList<RunningRobloxInstance>>? _instancesChangedHandler;
@@ -60,11 +66,14 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
     private string _resolvedGameName = string.Empty;
     private string _resolvedGamePlaceIdText = string.Empty;
     private string? _resolvedGameThumbnailUrl;
+    private string? _resolvedOwnerAvatarUrl;
+    private string _resolvedOwnerName = string.Empty;
     private bool _hasResolvedGameInfo;
     private bool _isResolvingGameInfo;
     private bool _isResolvedPreviewCircular;
     private long? _resolvedPlaceId;
     private long? _resolvedUserId;
+    private long? _resolvedOwnerUserId;
     private int _isBackfillingTargets;
 
     private RobloxAccount? _selectedAccount;
@@ -160,6 +169,7 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
     public ObservableCollection<AccountItem> AccountItems { get; } = new();
     public ICollectionView FilteredAccountItems { get; }
     public ObservableCollection<SavedJoinTarget> SavedTargets { get; } = new();
+    public RobloxAccount? PrimaryAccount => Accounts.FirstOrDefault(a => a.IsPrimary);
 
     public event EventHandler? ActivityLogAppended;
 
@@ -338,12 +348,23 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
 
                     if (value.PlaceId is > 0 && !string.IsNullOrWhiteSpace(value.GameName))
                     {
+                        bool needsShareLinkRefresh = string.IsNullOrWhiteSpace(value.ThumbnailUrl) ||
+                            (value.TargetInput.Contains("/share", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(value.OwnerAvatarUrl));
+                        if (!needsShareLinkRefresh)
+                        {
+                            _gameInfoCts?.Cancel();
+                            _gameInfoCts?.Dispose();
+                            _gameInfoCts = null;
+                        }
+
                         var info = new RobloxGameInfo(value.PlaceId.Value, 0, value.GameName, value.ThumbnailUrl);
-                        if (!string.IsNullOrWhiteSpace(value.ThumbnailUrl))
+                        if (!string.IsNullOrWhiteSpace(value.ThumbnailUrl) &&
+                            string.IsNullOrWhiteSpace(value.OwnerName) &&
+                            string.IsNullOrWhiteSpace(value.OwnerAvatarUrl))
                         {
                             _gameInfoCache.TryAdd(value.PlaceId.Value, info);
                         }
-                        ApplyResolvedGameInfo(info);
+                        ApplyResolvedGameInfo(info, value.OwnerUserId, value.OwnerName, value.OwnerAvatarUrl);
                     }
                     else if (value.UserId is > 0 &&
                              !string.IsNullOrWhiteSpace(value.GameName) &&
@@ -492,6 +513,26 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         get => _resolvedGameThumbnailUrl;
         private set => SetProperty(ref _resolvedGameThumbnailUrl, value);
     }
+
+    public string? ResolvedOwnerAvatarUrl
+    {
+        get => _resolvedOwnerAvatarUrl;
+        private set
+        {
+            if (SetProperty(ref _resolvedOwnerAvatarUrl, value))
+            {
+                OnPropertyChanged(nameof(HasResolvedOwnerAvatar));
+            }
+        }
+    }
+
+    public string ResolvedOwnerName
+    {
+        get => _resolvedOwnerName;
+        private set => SetProperty(ref _resolvedOwnerName, value);
+    }
+
+    public bool HasResolvedOwnerAvatar => !string.IsNullOrWhiteSpace(_resolvedOwnerAvatarUrl);
 
     public bool HasResolvedGameInfo
     {
@@ -644,6 +685,7 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         FilteredAccountItems.Refresh();
         SyncAccountRunningStates(RunningInstances);
         OnPropertyChanged(nameof(AccountCountText));
+        OnPropertyChanged(nameof(PrimaryAccount));
         ScheduleLoadAccountAvatars(AccountItems.ToList());
     }
 
@@ -879,8 +921,34 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
                 existing.RobloxSettings = account.RobloxSettings;
             }
 
-            _accountStore?.Upsert(existing);
-            existingItem.Refresh();
+            if (account.IsPrimary)
+            {
+                foreach (var other in AccountItems)
+                {
+                    if (!ReferenceEquals(other, existingItem))
+                    {
+                        other.Account.IsPrimary = false;
+                    }
+                }
+                existing.IsPrimary = true;
+            }
+
+            if (_accountStore != null)
+            {
+                if (account.IsPrimary)
+                {
+                    _accountStore.SaveAll(AccountItems.Select(a => a.Account));
+                }
+                else
+                {
+                    _accountStore.Upsert(existing);
+                }
+            }
+            foreach (var accItem in AccountItems)
+            {
+                accItem.Refresh();
+            }
+            OnPropertyChanged(nameof(PrimaryAccount));
             SyncAccountRunningStates(RunningInstances);
             SelectedAccountItem = existingItem;
             _setLocalizedStatus("Str_Accounts_StatusAdded", [existing.Username]);
@@ -1157,19 +1225,79 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         }
     }
 
+    public bool TogglePrimaryAccount(AccountItem? item, bool clearOverrides = false)
+    {
+        if (IsLaunching) return false;
+
+        if (item == null)
+        {
+            _setLocalizedStatus("Str_Accounts_StatusSelectForPrimary", Array.Empty<object?>());
+            return false;
+        }
+
+        if (item.IsPrimary)
+        {
+            item.Account.IsPrimary = false;
+            _accountStore?.SaveAll(AccountItems.Select(a => a.Account));
+            item.Refresh();
+            OnPropertyChanged(nameof(PrimaryAccount));
+            _setLocalizedStatus("Str_Accounts_StatusPrimaryClearedFormat", [item.Username]);
+            AppendActivityLog(LocalizationService.Instance.Format("Str_Accounts_StatusPrimaryClearedFormat", item.Username));
+            return true;
+        }
+
+        foreach (var accItem in AccountItems)
+        {
+            accItem.Account.IsPrimary = ReferenceEquals(accItem, item) || accItem.Id == item.Id;
+        }
+
+        if (clearOverrides)
+        {
+            item.Account.RobloxSettings = null;
+        }
+
+        _accountStore?.SaveAll(AccountItems.Select(a => a.Account));
+        foreach (var accItem in AccountItems)
+        {
+            accItem.Refresh();
+        }
+        OnPropertyChanged(nameof(PrimaryAccount));
+
+        _setLocalizedStatus("Str_Accounts_StatusPrimarySetFormat", [item.Username]);
+        AppendActivityLog(LocalizationService.Instance.Format("Str_Accounts_StatusPrimarySetFormat", item.Username));
+        return true;
+    }
+
     public int ApplyBatchAfkPreset()
     {
         if (IsLaunching) return 0;
 
-        var targets = AccountItems.Where(a => a.IsChecked).ToList();
-        if (targets.Count == 0 && SelectedAccountItem is AccountItem selected)
+        var selectedTargets = AccountItems.Where(a => a.IsChecked).ToList();
+        if (selectedTargets.Count == 0 && SelectedAccountItem is AccountItem selected)
         {
-            targets.Add(selected);
+            selectedTargets.Add(selected);
+        }
+
+        if (selectedTargets.Count == 0)
+        {
+            _setLocalizedStatus("Str_Accounts_StatusSelectForAfk", Array.Empty<object?>());
+            return 0;
+        }
+
+        var targets = new List<AccountItem>();
+        foreach (var item in selectedTargets)
+        {
+            if (item.IsPrimary)
+            {
+                AppendActivityLog(LocalizationService.Instance.Format("Str_Accounts_LogBatchAfkSkippedPrimaryFormat", item.Username));
+                continue;
+            }
+            targets.Add(item);
         }
 
         if (targets.Count == 0)
         {
-            _setLocalizedStatus("Str_Accounts_StatusSelectForAfk", Array.Empty<object?>());
+            _setLocalizedStatus("Str_Accounts_StatusBatchAfkSkippedPrimary", Array.Empty<object?>());
             return 0;
         }
 
@@ -1245,6 +1373,9 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         bool isUserTarget = parsedSaved.Kind == LaunchTargetKind.FollowUser;
         long? resolvedPlaceForSave = isUserTarget ? null : (_resolvedPlaceId ?? parsedSaved.PlaceId);
         long? resolvedUserForSave = isUserTarget ? (_resolvedUserId ?? parsedSaved.UserId) : null;
+        long? resolvedOwnerUserForSave = isUserTarget ? null : _resolvedOwnerUserId;
+        string? resolvedOwnerNameForSave = isUserTarget || string.IsNullOrWhiteSpace(_resolvedOwnerName) ? null : _resolvedOwnerName;
+        string? resolvedOwnerAvatarForSave = isUserTarget || string.IsNullOrWhiteSpace(_resolvedOwnerAvatarUrl) ? null : _resolvedOwnerAvatarUrl;
 
         var existing = SavedTargets.FirstOrDefault(t =>
             string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
@@ -1259,6 +1390,9 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
             existing.UserId = isUserTarget ? (resolvedUserForSave ?? existing.UserId) : null;
             existing.GameName = !string.IsNullOrWhiteSpace(_resolvedGameName) ? _resolvedGameName : existing.GameName;
             existing.ThumbnailUrl = !string.IsNullOrWhiteSpace(_resolvedGameThumbnailUrl) ? _resolvedGameThumbnailUrl : existing.ThumbnailUrl;
+            existing.OwnerUserId = isUserTarget ? null : (resolvedOwnerUserForSave ?? existing.OwnerUserId);
+            existing.OwnerName = isUserTarget ? null : (resolvedOwnerNameForSave ?? existing.OwnerName);
+            existing.OwnerAvatarUrl = isUserTarget ? null : (resolvedOwnerAvatarForSave ?? existing.OwnerAvatarUrl);
             existing.UpdatedAt = DateTimeOffset.UtcNow;
             saved = existing;
             int idx = SavedTargets.IndexOf(existing);
@@ -1278,6 +1412,9 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
                 UserId = resolvedUserForSave,
                 GameName = string.IsNullOrWhiteSpace(_resolvedGameName) ? null : _resolvedGameName,
                 ThumbnailUrl = string.IsNullOrWhiteSpace(_resolvedGameThumbnailUrl) ? null : _resolvedGameThumbnailUrl,
+                OwnerUserId = resolvedOwnerUserForSave,
+                OwnerName = resolvedOwnerNameForSave,
+                OwnerAvatarUrl = resolvedOwnerAvatarForSave,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
             SavedTargets.Add(saved);
@@ -1344,6 +1481,33 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
             return;
         }
 
+        if (parsed.Kind == LaunchTargetKind.ShareLink && !string.IsNullOrWhiteSpace(parsed.ShareCode))
+        {
+            string shareCode = parsed.ShareCode.Trim();
+            if (_shareLinkPreviewCache.TryGetValue(shareCode, out var cachedShare))
+            {
+                ApplyResolvedGameInfo(
+                    cachedShare.GameInfo,
+                    cachedShare.OwnerUserId,
+                    cachedShare.OwnerName,
+                    cachedShare.OwnerAvatarUrl);
+                return;
+            }
+
+            var cookies = GetCookieCandidatesForPreview();
+            if (cookies.Count == 0)
+            {
+                ClearResolvedGameInfo();
+                return;
+            }
+
+            var shareCts = new CancellationTokenSource();
+            _gameInfoCts = shareCts;
+            var shareSyncContext = SynchronizationContext.Current;
+            _ = ResolveShareLinkPreviewDebouncedAsync(shareCode, cookies, shareSyncContext, shareCts.Token);
+            return;
+        }
+
         if (parsed.PlaceId is not > 0)
         {
             ClearResolvedGameInfo();
@@ -1361,6 +1525,188 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         _gameInfoCts = cts;
         var syncContext = SynchronizationContext.Current;
         _ = ResolveGameInfoDebouncedAsync(placeId, syncContext, cts.Token);
+    }
+
+    internal IReadOnlyList<string> GetCookieCandidatesForPreview()
+    {
+        var candidates = new List<string>();
+        var seenIds = new HashSet<Guid>();
+
+        void TryAdd(RobloxAccount? account)
+        {
+            if (account != null && seenIds.Add(account.Id) && !string.IsNullOrWhiteSpace(account.Cookie))
+            {
+                candidates.Add(account.Cookie);
+            }
+        }
+
+        TryAdd(Accounts.FirstOrDefault(a => a.IsPrimary));
+        TryAdd(_selectedAccountItem?.Account ?? _selectedAccount);
+        foreach (var acc in Accounts)
+        {
+            TryAdd(acc);
+        }
+
+        return candidates;
+    }
+
+    private async Task ResolveShareLinkPreviewDebouncedAsync(
+        string shareCode,
+        IReadOnlyList<string> cookies,
+        SynchronizationContext? syncContext,
+        CancellationToken ct)
+    {
+        void PostToCaller(Action action)
+        {
+            if (syncContext != null)
+            {
+                syncContext.Post(_ => action(), null);
+            }
+            else
+            {
+                action();
+            }
+        }
+
+        try
+        {
+            await Task.Delay(350, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return;
+            PostToCaller(() =>
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    IsResolvingGameInfo = true;
+                }
+            });
+
+            PrivateServerPreviewInfo? preview;
+            if (_injectedAuthService != null)
+            {
+                preview = await ResolveShareLinkPreviewCoreAsync(_injectedAuthService, shareCode, cookies, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                using var auth = new RobloxAuthService();
+                preview = await ResolveShareLinkPreviewCoreAsync(auth, shareCode, cookies, ct).ConfigureAwait(false);
+            }
+
+            if (ct.IsCancellationRequested) return;
+
+            if (preview != null)
+            {
+                _shareLinkPreviewCache[shareCode] = preview;
+            }
+
+            PostToCaller(() =>
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    if (preview != null)
+                    {
+                        ApplyResolvedGameInfo(
+                            preview.GameInfo,
+                            preview.OwnerUserId,
+                            preview.OwnerName,
+                            preview.OwnerAvatarUrl);
+                    }
+                    else
+                    {
+                        ClearResolvedGameInfo();
+                    }
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+            PostToCaller(() =>
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    ClearResolvedGameInfo();
+                }
+            });
+        }
+        finally
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                PostToCaller(() =>
+                {
+                    if (!ct.IsCancellationRequested)
+                    {
+                        IsResolvingGameInfo = false;
+                    }
+                });
+            }
+        }
+    }
+
+    private static async Task<PrivateServerPreviewInfo?> ResolveShareLinkPreviewCoreAsync(
+        IRobloxAuthService auth,
+        string shareCode,
+        IReadOnlyList<string> cookies,
+        CancellationToken ct)
+    {
+        ResolvedShareLink? resolved = null;
+        foreach (string cookie in cookies)
+        {
+            if (string.IsNullOrWhiteSpace(cookie)) continue;
+            try
+            {
+                resolved = await auth.ResolveShareLinkAsync(cookie, shareCode, ct).ConfigureAwait(false);
+                if (resolved.PlaceId > 0)
+                {
+                    break;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Try next candidate cookie
+            }
+        }
+
+        if (resolved == null || resolved.PlaceId <= 0)
+        {
+            return null;
+        }
+
+        var gameInfoTask = auth.GetGameInfoByPlaceIdAsync(resolved.PlaceId, ct);
+        Task<string?> avatarTask = resolved.OwnerUserId is > 0
+            ? auth.GetAvatarThumbnailUrlAsync(resolved.OwnerUserId.Value, "150x150", isCircular: true, ct)
+            : Task.FromResult<string?>(null);
+        Task<AuthenticatedUser?> ownerUserTask = resolved.OwnerUserId is > 0 && string.IsNullOrWhiteSpace(resolved.OwnerName)
+            ? auth.GetUserByIdAsync(resolved.OwnerUserId.Value, ct)
+            : Task.FromResult<AuthenticatedUser?>(null);
+
+        await Task.WhenAll(gameInfoTask, avatarTask, ownerUserTask).ConfigureAwait(false);
+
+        var gameInfo = gameInfoTask.Result
+            ?? new RobloxGameInfo(resolved.PlaceId, resolved.UniverseId ?? 0, $"Place {resolved.PlaceId}", null);
+        string? ownerName = !string.IsNullOrWhiteSpace(resolved.OwnerName)
+            ? resolved.OwnerName
+            : FormatOwnerDisplayName(ownerUserTask.Result);
+
+        return new PrivateServerPreviewInfo(gameInfo, resolved.OwnerUserId, ownerName, avatarTask.Result);
+    }
+
+    private static string? FormatOwnerDisplayName(AuthenticatedUser? user)
+    {
+        if (user == null) return null;
+        if (!string.IsNullOrWhiteSpace(user.DisplayName) &&
+            !string.IsNullOrWhiteSpace(user.Name) &&
+            !string.Equals(user.DisplayName, user.Name, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{user.DisplayName} (@{user.Name})";
+        }
+        return !string.IsNullOrWhiteSpace(user.Name) ? $"@{user.Name}" : user.DisplayName;
     }
 
     private async Task ResolveUserPreviewDebouncedAsync(
@@ -1512,7 +1858,9 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         try
         {
             var candidates = SavedTargets
-                .Where(t => string.IsNullOrWhiteSpace(t.ThumbnailUrl) || (!t.UserId.HasValue && !t.PlaceId.HasValue))
+                .Where(t => string.IsNullOrWhiteSpace(t.ThumbnailUrl) ||
+                            (!t.UserId.HasValue && !t.PlaceId.HasValue) ||
+                            (t.TargetInput.Contains("/share", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(t.OwnerAvatarUrl)))
                 .ToList();
 
             if (candidates.Count == 0)
@@ -1563,6 +1911,43 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
                         }
                         catch { }
                     }
+                    else if (parsed.Kind == LaunchTargetKind.ShareLink && !string.IsNullOrWhiteSpace(parsed.ShareCode))
+                    {
+                        var cookies = GetCookieCandidatesForPreview();
+                        if (cookies.Count > 0)
+                        {
+                            try
+                            {
+                                var preview = await ResolveShareLinkPreviewCoreAsync(auth, parsed.ShareCode, cookies, ct).ConfigureAwait(false);
+                                if (preview != null)
+                                {
+                                    target.PlaceId = preview.GameInfo.PlaceId;
+                                    if (string.IsNullOrWhiteSpace(target.GameName))
+                                    {
+                                        target.GameName = preview.GameInfo.Name;
+                                    }
+                                    if (!string.IsNullOrWhiteSpace(preview.GameInfo.ThumbnailUrl))
+                                    {
+                                        target.ThumbnailUrl = preview.GameInfo.ThumbnailUrl;
+                                    }
+                                    if (preview.OwnerUserId is > 0)
+                                    {
+                                        target.OwnerUserId = preview.OwnerUserId;
+                                    }
+                                    if (!string.IsNullOrWhiteSpace(preview.OwnerName))
+                                    {
+                                        target.OwnerName = preview.OwnerName;
+                                    }
+                                    if (!string.IsNullOrWhiteSpace(preview.OwnerAvatarUrl))
+                                    {
+                                        target.OwnerAvatarUrl = preview.OwnerAvatarUrl;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
                     else if (parsed.PlaceId is > 0 && string.IsNullOrWhiteSpace(target.ThumbnailUrl))
                     {
                         try
@@ -1609,6 +1994,14 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
                                         captured.GameName,
                                         captured.ThumbnailUrl,
                                         FormattedLabel: captured.GameName));
+                                }
+                                else if (captured.PlaceId is > 0 && !string.IsNullOrWhiteSpace(captured.GameName))
+                                {
+                                    ApplyResolvedGameInfo(
+                                        new RobloxGameInfo(captured.PlaceId.Value, 0, captured.GameName, captured.ThumbnailUrl),
+                                        captured.OwnerUserId,
+                                        captured.OwnerName,
+                                        captured.OwnerAvatarUrl);
                                 }
                             }
                         });
@@ -1706,7 +2099,11 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         }
     }
 
-    private void ApplyResolvedGameInfo(RobloxGameInfo? info)
+    private void ApplyResolvedGameInfo(
+        RobloxGameInfo? info,
+        long? ownerUserId = null,
+        string? ownerName = null,
+        string? ownerAvatarUrl = null)
     {
         if (info == null)
         {
@@ -1716,9 +2113,14 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
 
         _resolvedPlaceId = info.PlaceId;
         _resolvedUserId = null;
+        _resolvedOwnerUserId = ownerUserId;
         IsResolvedPreviewCircular = false;
         ResolvedGameName = info.Name;
-        ResolvedGamePlaceIdText = LocalizationService.Instance.Format("Str_Accounts_PlaceIdFormat", info.PlaceId);
+        ResolvedOwnerName = ownerName ?? string.Empty;
+        ResolvedOwnerAvatarUrl = string.IsNullOrWhiteSpace(ownerAvatarUrl) ? null : ownerAvatarUrl;
+        ResolvedGamePlaceIdText = !string.IsNullOrWhiteSpace(ownerName)
+            ? LocalizationService.Instance.Format("Str_Accounts_PrivateServerSubtitleFormat", ownerName, info.PlaceId)
+            : LocalizationService.Instance.Format("Str_Accounts_PlaceIdFormat", info.PlaceId);
         ResolvedGameThumbnailUrl = info.ThumbnailUrl;
         HasResolvedGameInfo = true;
     }
@@ -1733,6 +2135,9 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
 
         _resolvedPlaceId = null;
         _resolvedUserId = info.UserId;
+        _resolvedOwnerUserId = null;
+        ResolvedOwnerName = string.Empty;
+        ResolvedOwnerAvatarUrl = null;
         IsResolvedPreviewCircular = true;
         ResolvedGameName = !string.IsNullOrWhiteSpace(info.FormattedLabel)
             ? info.FormattedLabel!
@@ -1752,10 +2157,13 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
     {
         _resolvedPlaceId = null;
         _resolvedUserId = null;
+        _resolvedOwnerUserId = null;
         IsResolvedPreviewCircular = false;
         ResolvedGameName = string.Empty;
         ResolvedGamePlaceIdText = string.Empty;
         ResolvedGameThumbnailUrl = null;
+        ResolvedOwnerName = string.Empty;
+        ResolvedOwnerAvatarUrl = null;
         HasResolvedGameInfo = false;
         IsResolvingGameInfo = false;
     }
@@ -1980,6 +2388,7 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         bool lastAppliedOverride = false;
         bool shouldProtectSettings = false;
         var pidsToProtect = new HashSet<int>();
+        var primaryPids = new HashSet<int>();
         IAsyncDisposable? guardSession = null;
 
         IsLaunching = true;
@@ -2017,10 +2426,13 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
             OnPropertyChanged(nameof(CanCancelLaunch));
             var ct = _launchCts.Token;
 
-            bool hasAnySettingsOverride = targets.Any(t => t.Account.RobloxSettings?.HasOverrides == true);
+            bool hasPrimaryTarget = targets.Any(t => t.Account.IsPrimary);
+            bool hasAnySettingsOverride = targets.Any(t => !t.Account.IsPrimary && t.Account.RobloxSettings?.HasOverrides == true);
             var initialRunningPids = _processSupervisor?.CaptureRunningClientPids() ?? new HashSet<int>();
             shouldProtectSettings = hasAnySettingsOverride ||
-                                    (_settings.MultiInstanceEnabled && (targets.Count > 1 || initialRunningPids.Count > 0));
+                                    hasPrimaryTarget ||
+                                    (_settings.MultiInstanceEnabled && (targets.Count > 1 || initialRunningPids.Count > 0)) ||
+                                    _globalSettingsGuard.IsProtectionActive;
             foreach (int p in initialRunningPids)
             {
                 pidsToProtect.Add(p);
@@ -2087,7 +2499,10 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
                     _setLocalizedStatus("Str_Accounts_StatusLaunchingItemFormat", [item.Username, i + 1, targets.Count]);
                     AppendActivityLog(LocalizationService.Instance.Format("Str_Accounts_StatusLaunchingItemFormat", item.Username, i + 1, targets.Count));
 
-                    if (item.Account.RobloxSettings?.HasOverrides == true)
+                    bool isPrimaryItem = item.Account.IsPrimary;
+                    bool hasOverrideForItem = !isPrimaryItem && item.Account.RobloxSettings?.HasOverrides == true;
+
+                    if (hasOverrideForItem)
                     {
                         try
                         {
@@ -2096,7 +2511,7 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
                                 _globalSettingsGuard.RestoreOriginalAndProtect(Array.Empty<int>(), enableReadOnlyProtection: false);
                             }
 
-                            _globalSettingsGuard.ApplyProfileForLaunch(item.Account.RobloxSettings);
+                            _globalSettingsGuard.ApplyProfileForLaunch(item.Account.RobloxSettings!);
                             lastAppliedOverride = true;
                             AppendActivityLog(LocalizationService.Instance.Format("Str_Accounts_LogAppliedSettingsFormat", item.Username, item.SettingsSummary));
                         }
@@ -2152,7 +2567,14 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
 
                             if (result.ProcessId.HasValue)
                             {
-                                pidsToProtect.Add(result.ProcessId.Value);
+                                if (isPrimaryItem)
+                                {
+                                    primaryPids.Add(result.ProcessId.Value);
+                                }
+                                else
+                                {
+                                    pidsToProtect.Add(result.ProcessId.Value);
+                                }
                             }
 
                             AppendActivityLog(LocalizationService.Instance.Format(
@@ -2193,8 +2615,9 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
                         AppendActivityLog(LocalizationService.Instance.Format("Str_Accounts_LogLaunchItemFailedFormat", item.Username, ex.Message));
                     }
 
-                    bool hasOverrideForItem = item.Account.RobloxSettings?.HasOverrides == true;
-                    bool shouldWaitForWindow = launchSucceeded && _processSupervisor != null && (i < targets.Count - 1 || hasOverrideForItem);
+                    bool shouldWaitForWindow = launchSucceeded &&
+                                               _processSupervisor != null &&
+                                               (i < targets.Count - 1 || hasOverrideForItem || (isPrimaryItem && !lastResult?.ProcessId.HasValue == true));
                     if (shouldWaitForWindow)
                     {
                         int timeoutSeconds = Math.Max(1, (int)Math.Ceiling(WindowWaitTimeout.TotalSeconds));
@@ -2209,7 +2632,14 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
 
                         if (waitResult.ProcessId.HasValue)
                         {
-                            pidsToProtect.Add(waitResult.ProcessId.Value);
+                            if (isPrimaryItem)
+                            {
+                                primaryPids.Add(waitResult.ProcessId.Value);
+                            }
+                            else
+                            {
+                                pidsToProtect.Add(waitResult.ProcessId.Value);
+                            }
                         }
 
                         if (waitResult.WindowReady)
@@ -2257,12 +2687,22 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
             {
                 try
                 {
-                    bool enableReadOnly = successCount > 0 || pidsToProtect.Count > 0;
-                    _globalSettingsGuard.RestoreOriginalAndProtect(pidsToProtect, enableReadOnlyProtection: enableReadOnly);
-                    AppendActivityLog(LocalizationService.Instance.GetString(
-                        enableReadOnly && _globalSettingsGuard.IsProtectionActive
-                            ? "Str_Accounts_LogSettingsProtectedReadOnly"
-                            : "Str_Accounts_LogSettingsRestored"));
+                    bool enableReadOnly = pidsToProtect.Count > 0;
+                    _globalSettingsGuard.RestoreOriginalAndProtect(
+                        pidsToProtect,
+                        enableReadOnlyProtection: enableReadOnly,
+                        primaryPids: primaryPids);
+                    if (_globalSettingsGuard.IsPrimaryAccountActive)
+                    {
+                        AppendActivityLog(LocalizationService.Instance.GetString("Str_Accounts_LogPrimarySettingsWritable"));
+                    }
+                    else
+                    {
+                        AppendActivityLog(LocalizationService.Instance.GetString(
+                            enableReadOnly && _globalSettingsGuard.IsProtectionActive
+                                ? "Str_Accounts_LogSettingsProtectedReadOnly"
+                                : "Str_Accounts_LogSettingsRestored"));
+                    }
                 }
                 catch (Exception ex)
                 {
