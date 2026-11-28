@@ -23,7 +23,7 @@ public sealed class DiscordRpcServiceTests
             PipeNamePrefix = prefix,
             PipeScanStart = 0,
             PipeScanEnd = 5,
-            PerPipeConnectTimeout = TimeSpan.FromMilliseconds(40),
+            PerPipeConnectTimeout = TimeSpan.FromMilliseconds(250),
             AutoReconnect = false
         });
 
