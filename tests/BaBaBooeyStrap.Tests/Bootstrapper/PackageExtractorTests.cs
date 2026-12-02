@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Security;
 using System.Text;
 using BaBaBooeyStrap.Bootstrapper.Deployment;
@@ -244,5 +245,78 @@ public sealed class PackageExtractorTests : IDisposable
         File.Exists(Path.Combine(versionDir, "textures", "asset2.png")).Should().BeTrue();
         File.Exists(Path.Combine(versionDir, "textures", "asset1.png")).Should().BeFalse();
         File.Exists(Path.Combine(versionDir, "textures", "asset3.png")).Should().BeFalse();
+    }
+
+    private static byte[] CreateRawZipArchive(params (string EntryName, byte[] Content)[] entries)
+    {
+        using var ms = new MemoryStream();
+        using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var (entryName, content) in entries)
+            {
+                var entry = archive.CreateEntry(entryName);
+                using var stream = entry.Open();
+                if (content.Length > 0)
+                {
+                    stream.Write(content, 0, content.Length);
+                }
+            }
+        }
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public void ExtractZip_BareRootEntries_SkipsSafelyAndExtractsNormalFiles()
+    {
+        // Arrange
+        byte[] zipBytes = CreateRawZipArchive(
+            (@"\", Array.Empty<byte>()),
+            ("/", Array.Empty<byte>()),
+            ("RobloxPlayerBeta.exe", Encoding.UTF8.GetBytes("BinaryContent"))
+        );
+        string extractDir = Path.Combine(_tempDirectory, "extract_bare_root");
+
+        // Act
+        Action act = () => _extractor.ExtractZip(zipBytes, extractDir);
+
+        // Assert
+        act.Should().NotThrow();
+        File.Exists(Path.Combine(extractDir, "RobloxPlayerBeta.exe")).Should().BeTrue();
+    }
+
+    [Fact]
+    public void ExtractZip_SingleLeadingSlashEntries_NormalizesAndExtractsIntoTargetDirectory()
+    {
+        // Arrange
+        byte[] zipBytes = CreateRawZipArchive(
+            (@"\RobloxPlayerBeta.exe", Encoding.UTF8.GetBytes("BinaryContent")),
+            ("/content/a.txt", Encoding.UTF8.GetBytes("TextContent"))
+        );
+        string extractDir = Path.Combine(_tempDirectory, "extract_single_leading_slash");
+
+        // Act
+        Action act = () => _extractor.ExtractZip(zipBytes, extractDir);
+
+        // Assert
+        act.Should().NotThrow();
+        File.Exists(Path.Combine(extractDir, "RobloxPlayerBeta.exe")).Should().BeTrue();
+        File.Exists(Path.Combine(extractDir, "content", "a.txt")).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(@"\\server\share\evil.txt")]
+    [InlineData("//server/share/evil.txt")]
+    [InlineData(@"\/evil.txt")]
+    [InlineData(@"C:\evil.txt")]
+    [InlineData(@"\..\evil.txt")]
+    public void ExtractZip_UncDriveLetterOrLeadingSlashTraversal_ThrowsSecurityException(string maliciousEntryName)
+    {
+        // Arrange
+        byte[] zipBytes = CreateRawZipArchive((maliciousEntryName, Encoding.UTF8.GetBytes("MaliciousPayload")));
+        string extractDir = Path.Combine(_tempDirectory, "extract_malicious_rooted");
+
+        // Act & Assert
+        Action act = () => _extractor.ExtractZip(zipBytes, extractDir);
+        act.Should().Throw<SecurityException>().WithMessage("*ZipSlip*");
     }
 }

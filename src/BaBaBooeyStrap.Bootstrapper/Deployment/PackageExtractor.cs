@@ -239,19 +239,28 @@ public class PackageExtractor : IPackageExtractor
                     continue;
                 }
 
-                if (rawName.Contains(':') || Path.IsPathRooted(rawName))
+                if (rawName.Contains(':') || IsDoubleSlashPrefixed(rawName) || IsDoubleSlashPrefixed(rawName.TrimStart()))
                 {
                     throw new SecurityException($"ZipSlip invalid/rooted entry name detected: {entry.Name}");
                 }
 
                 string normalizedEntryName = rawName
                     .Replace('/', Path.DirectorySeparatorChar)
-                    .Replace('\\', Path.DirectorySeparatorChar)
-                    .TrimStart(Path.DirectorySeparatorChar);
+                    .Replace('\\', Path.DirectorySeparatorChar);
+
+                if (normalizedEntryName.Length > 0 && normalizedEntryName[0] == Path.DirectorySeparatorChar)
+                {
+                    normalizedEntryName = normalizedEntryName[1..];
+                }
 
                 if (string.IsNullOrWhiteSpace(normalizedEntryName))
                 {
                     continue;
+                }
+
+                if (Path.IsPathRooted(normalizedEntryName))
+                {
+                    throw new SecurityException($"ZipSlip invalid/rooted entry name detected: {entry.Name}");
                 }
 
                 if (ContainsUnsafeSegment(normalizedEntryName))
@@ -410,6 +419,11 @@ public class PackageExtractor : IPackageExtractor
             throw new InvalidDataException("Failed to open zip archive. Archive may be corrupted or malformed.", ex);
         }
     }
+
+    private static bool IsDoubleSlashPrefixed(string path) =>
+        path.Length >= 2 &&
+        (path[0] == '/' || path[0] == '\\') &&
+        (path[1] == '/' || path[1] == '\\');
 
     private static bool ContainsUnsafeSegment(string relativePath)
     {
