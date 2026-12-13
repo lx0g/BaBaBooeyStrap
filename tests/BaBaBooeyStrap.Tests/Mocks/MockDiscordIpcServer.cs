@@ -198,6 +198,12 @@ public sealed class MockDiscordIpcServer : IDisposable
                 await pipe.WriteAsync(header, _cts.Token).ConfigureAwait(false);
                 await pipe.FlushAsync(_cts.Token).ConfigureAwait(false);
             }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (IOException)
+            {
+            }
             finally
             {
                 _writeLock.Release();

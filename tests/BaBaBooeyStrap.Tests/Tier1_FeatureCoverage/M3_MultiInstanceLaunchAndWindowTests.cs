@@ -365,14 +365,14 @@ public sealed class M3_MultiInstanceLaunchAndWindowTests
             1,
             @"\\.\DISPLAY1",
             true,
-            new User32.RECT { Left = 0, Top = 0, Right = 1280, Bottom = 720 },
-            new User32.RECT { Left = 0, Top = 0, Right = 1280, Bottom = 720 });
+            new User32.RECT { Left = 0, Top = 0, Right = 900, Bottom = 640 },
+            new User32.RECT { Left = 0, Top = 0, Right = 900, Bottom = 640 });
         var mon2 = new MonitorInfo(
             2,
             @"\\.\DISPLAY2",
             false,
-            new User32.RECT { Left = 1280, Top = 0, Right = 2560, Bottom = 720 },
-            new User32.RECT { Left = 1280, Top = 0, Right = 2560, Bottom = 720 });
+            new User32.RECT { Left = 900, Top = 0, Right = 1800, Bottom = 640 },
+            new User32.RECT { Left = 900, Top = 0, Right = 1800, Bottom = 640 });
 
         var tiling = new WindowTilingService(new Win32WindowInterop(), new FakeMonitorProvider([mon1, mon2]));
 
@@ -383,9 +383,9 @@ public sealed class M3_MultiInstanceLaunchAndWindowTests
         winInterop.TryGetExtendedFrameBounds(win1.Hwnd, out var rect1).Should().BeTrue();
         winInterop.TryGetExtendedFrameBounds(win2.Hwnd, out var rect2).Should().BeTrue();
         rect1.Left.Should().Be(0);
-        rect1.Right.Should().Be(640);
-        rect2.Left.Should().Be(640);
-        rect2.Right.Should().Be(1280);
+        rect1.Right.Should().Be(450);
+        rect2.Left.Should().Be(450);
+        rect2.Right.Should().Be(900);
 
         bool overlaps =
             rect1.Left < rect2.Right &&
@@ -399,9 +399,9 @@ public sealed class M3_MultiInstanceLaunchAndWindowTests
         winInterop.TryGetExtendedFrameBounds(win1.Hwnd, out var mainRect).Should().BeTrue();
         winInterop.TryGetExtendedFrameBounds(win2.Hwnd, out var sideRect).Should().BeTrue();
         mainRect.Left.Should().Be(0);
-        mainRect.Width.Should().Be(1280);
-        sideRect.Left.Should().Be(1280);
-        sideRect.Width.Should().Be(1280);
+        mainRect.Width.Should().Be(900);
+        sideRect.Left.Should().Be(900);
+        sideRect.Width.Should().Be(900);
     }
 
     [Fact]

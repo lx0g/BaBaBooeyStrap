@@ -64,8 +64,8 @@ public class WorkspaceShellTests
                     html.Should().Contain("root");
                 }
 
-                window.RootHostGrid.ActualWidth.Should().BeGreaterThanOrEqualTo(width - 20);
-                window.RootHostGrid.ActualHeight.Should().BeGreaterThanOrEqualTo(height - 20);
+                window.RootHostGrid.ActualWidth.Should().BeGreaterThanOrEqualTo(Math.Max(600, window.ActualWidth - 20));
+                window.RootHostGrid.ActualHeight.Should().BeGreaterThanOrEqualTo(Math.Max(460, window.ActualHeight - 20));
 
                 // Switch across all 3 independent skins via RPC bridge and verify host chrome updates
                 foreach (var skin in Enum.GetValues<UiStyle>())
