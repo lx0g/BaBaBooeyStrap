@@ -40,18 +40,27 @@ export function App() {
   const [igniteTick, setIgniteTick] = useState(0);
   const [morphKey, setMorphKey] = useState(0);
 
-  const loadBootstrap = useCallback(async () => {
-    const boot = await rpc.invoke<AppBootstrapDto>('app.getBootstrap');
-    setBootstrap(boot);
-    setState(boot.state);
-    setStrings(boot.strings || {});
-    setNeedsOnboarding(boot.needsOnboarding);
-    void rpc.invoke('ui:ready').catch(() => {});
-  }, []);
+  const [bootFailed, setBootFailed] = useState(false);
+  const [bootAttempt, setBootAttempt] = useState(0);
 
   useEffect(() => {
-    void loadBootstrap();
+    let active = true;
+    setBootFailed(false);
+    void rpc.invoke<AppBootstrapDto>('app.getBootstrap').then((boot) => {
+      if (!active) return;
+      if (!boot?.state?.appearance) throw new Error('Invalid bootstrap response');
+      setBootstrap(boot);
+      setState(boot.state);
+      setStrings(boot.strings || {});
+      setNeedsOnboarding(boot.needsOnboarding);
+      void rpc.invoke('ui:ready').catch(() => {});
+    }).catch(() => {
+      if (active) setBootFailed(true);
+    });
+    return () => { active = false; };
+  }, [bootAttempt]);
 
+  useEffect(() => {
     const unsubStatus = rpc.subscribe('status:changed', () => {
       void rpc.invoke<AppStateSnapshotDto>('app.getState').then(setState).catch(() => {});
     });
@@ -89,11 +98,12 @@ export function App() {
       unsubHud();
       unsubTimers();
     };
-  }, [loadBootstrap]);
+  }, []);
 
   // Global Ctrl+K shortcut
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
@@ -183,6 +193,9 @@ export function App() {
         });
         if (res?.state) {
           setState(res.state);
+          if (!res.undone) {
+            notify(isZh ? '設定已變更，無法復原這次操作。' : 'Settings have changed. Undo is no longer available.', 'warning');
+          }
           if (bootstrap) {
             const nextZh = res.state.appearance.resolvedLanguageTag.toLowerCase().startsWith('zh');
             setStrings(nextZh ? bootstrap.zhStrings : bootstrap.enStrings);
@@ -232,6 +245,18 @@ export function App() {
     const next: UiStyle = UI_SKIN_ORDER[(idx + 1) % UI_SKIN_ORDER.length];
     void handlePatch({ uiStyle: next });
   }, [handlePatch, state]);
+
+  if (bootFailed) {
+    const zh = navigator.language.toLowerCase().startsWith('zh');
+    return (
+      <div role="alert" className="flex h-full flex-col items-center justify-center gap-4">
+        <p>{zh ? '無法載入啟動器設定。' : 'Could not load launcher settings.'}</p>
+        <button className="ui-btn ui-btn-primary" onClick={() => setBootAttempt((n) => n + 1)}>
+          {zh ? '重試' : 'Retry'}
+        </button>
+      </div>
+    );
+  }
 
   if (!bootstrap || !state) {
     return (

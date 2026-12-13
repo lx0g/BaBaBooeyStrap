@@ -178,6 +178,15 @@ public partial class MainWindow : Window
         await InitializeWebViewAsync();
     }
 
+    private static readonly Uri WebUiOrigin = new(VirtualHostOrigin);
+
+    internal static bool IsWebUiSource(string? source) =>
+        Uri.TryCreate(source, UriKind.Absolute, out var uri) &&
+        uri.Scheme == WebUiOrigin.Scheme &&
+        uri.IdnHost.Equals(WebUiOrigin.IdnHost, StringComparison.OrdinalIgnoreCase) &&
+        uri.Port == WebUiOrigin.Port &&
+        uri.UserInfo.Length == 0;
+
     private async Task InitializeWebViewAsync()
     {
         try
@@ -204,7 +213,7 @@ public partial class MainWindow : Window
             core.AddWebResourceRequestedFilter(VirtualHostOrigin + "/*", CoreWebView2WebResourceContext.All);
             core.WebResourceRequested += (_, args) =>
             {
-                if (!args.Request.Uri.StartsWith(VirtualHostOrigin, StringComparison.OrdinalIgnoreCase))
+                if (!IsWebUiSource(args.Request.Uri))
                 {
                     return;
                 }
@@ -234,7 +243,7 @@ public partial class MainWindow : Window
 
             core.NavigationStarting += (_, args) =>
             {
-                if (args.Uri.StartsWith(VirtualHostOrigin, StringComparison.OrdinalIgnoreCase))
+                if (IsWebUiSource(args.Uri))
                 {
                     return;
                 }
@@ -265,8 +274,14 @@ public partial class MainWindow : Window
                 }
             };
 
+            core.NavigationCompleted += (_, args) =>
+            {
+                if (args.IsSuccess && IsWebUiSource(core.Source)) OnWebUiReady();
+            };
+
             core.WebMessageReceived += async (_, args) =>
             {
+                if (!IsWebUiSource(args.Source)) return;
                 try
                 {
                     string raw = args.TryGetWebMessageAsString();

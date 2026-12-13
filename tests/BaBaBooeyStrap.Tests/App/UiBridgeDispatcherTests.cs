@@ -10,6 +10,7 @@ using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Integrations.Companion;
+using BaBaBooeyStrap.Integrations.Window;
 using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 
@@ -63,6 +64,58 @@ public sealed class UiBridgeDispatcherTests : IDisposable
         doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue(
             $"RPC '{method}' failed with error: {(doc.RootElement.TryGetProperty("error", out var err) ? err.ToString() : "<none>")}");
         return doc.RootElement.GetProperty("result").Clone();
+    }
+
+    [Theory]
+    [InlineData(MainWindow.VirtualHostOrigin + "/index.html", true)]
+    [InlineData("https://APP.bababooeystrap.local:443/", true)]
+    [InlineData(MainWindow.VirtualHostOrigin + ".example.org/", false)]
+    [InlineData(MainWindow.VirtualHostOrigin + ":8443/", false)]
+    [InlineData("http://app.bababooeystrap.local/", false)]
+    [InlineData("about:blank", false)]
+    [InlineData(null, false)]
+    public void WebUiSource_RequiresExactOrigin(string? source, bool allowed)
+    {
+        MainWindow.IsWebUiSource(source).Should().Be(allowed);
+    }
+
+    [Fact]
+    public void Hop_RequiresMatchingAccountAndPrefersStableIdentifiers()
+    {
+        var account = new AccountItem(new RobloxAccount { UserId = 42, Username = "Player" });
+        var other = new RunningRobloxInstance(1, 0, 1, Guid.NewGuid(), 99, "Player",
+            null, null, false, false, true, null, 0, DateTimeOffset.UtcNow);
+        UiBridgeDispatcher.FindHopInstance(null, [other]).Should().BeNull();
+        UiBridgeDispatcher.FindHopInstance(account, [other]).Should().BeNull();
+        UiBridgeDispatcher.FindHopInstance(account, [other with { AccountId = null }]).Should().BeNull();
+
+        var match = other with { AccountId = account.Id, UserId = 42, IsFocused = false };
+        UiBridgeDispatcher.FindHopInstance(account, [other, match]).Should().BeSameAs(match);
+        UiBridgeDispatcher.FindHopInstance(account, [match with { AccountId = null }]).Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Undo_OlderPatchOnlyRestoresFieldsThatStillBelongToIt()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var (vm, store, _, bridge) = CreateBridgeHarness(sandbox);
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+        var first = await InvokeAsync(bridge, "settings.patch", new
+        {
+            uiStyle = "LiquidSpatial", themePalette = "SakuraInk"
+        });
+        await InvokeAsync(bridge, "settings.patch", new { uiStyle = "AtelierEditorial" });
+        var undo = await InvokeAsync(bridge, "settings.undo", new { undoId = first.GetProperty("undoId") });
+        undo.GetProperty("undone").GetBoolean().Should().BeTrue();
+        store.Prop.UiStyle.Should().Be(UiStyle.AtelierEditorial);
+        store.Prop.ThemePalette.Should().Be(ThemePalette.ObsidianIndigo);
+
+        var second = await InvokeAsync(bridge, "settings.patch", new { uiStyle = "ObsidianFlow" });
+        await InvokeAsync(bridge, "settings.patch", new { uiStyle = "LiquidSpatial" });
+        var stale = await InvokeAsync(bridge, "settings.undo", new { undoId = second.GetProperty("undoId") });
+        stale.GetProperty("undone").GetBoolean().Should().BeFalse();
+        store.Prop.UiStyle.Should().Be(UiStyle.LiquidSpatial);
     }
 
     [Fact]

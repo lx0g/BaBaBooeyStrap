@@ -670,7 +670,7 @@ public sealed class MultiRobloxIntegrationTests : IDisposable
         };
         store.Upsert(acc);
 
-        StaWpfRunner.Run(() =>
+        await StaWpfRunner.RunAsync(async () =>
         {
             MainWindow? window = null;
             try
@@ -687,7 +687,7 @@ public sealed class MultiRobloxIntegrationTests : IDisposable
                     method = "accounts.getSettings",
                     @params = new { accountId = acc.Id }
                 });
-                string getRaw = window.Bridge.HandleMessageAsync(getReq).GetAwaiter().GetResult();
+                string getRaw = await window.Bridge.HandleMessageAsync(getReq);
                 using var getDoc = System.Text.Json.JsonDocument.Parse(getRaw);
                 getDoc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
                 var res = getDoc.RootElement.GetProperty("result");
@@ -712,7 +712,7 @@ public sealed class MultiRobloxIntegrationTests : IDisposable
                         }
                     }
                 });
-                string saveRaw = window.Bridge.HandleMessageAsync(saveReq).GetAwaiter().GetResult();
+                string saveRaw = await window.Bridge.HandleMessageAsync(saveReq);
                 using var saveDoc = System.Text.Json.JsonDocument.Parse(saveRaw);
                 savedViaBridge = saveDoc.RootElement.GetProperty("result").GetProperty("saved").GetBoolean();
             }

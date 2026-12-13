@@ -27,7 +27,7 @@ declare global {
 type EventHandler = (payload: unknown) => void;
 
 class UiBridgeClient {
-  private readonly pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private readonly pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number }>();
   private readonly listeners = new Map<string, Set<EventHandler>>();
   private seq = 0;
   private initialized = false;
@@ -51,6 +51,7 @@ class UiBridgeClient {
         const id = String(msg.id ?? '');
         const entry = this.pending.get(id);
         if (!entry) return;
+        window.clearTimeout(entry.timer);
         this.pending.delete(id);
         if (msg.ok) entry.resolve(msg.result);
         else entry.reject(new Error(String(msg.error ?? 'Unknown RPC error')));
@@ -93,11 +94,23 @@ class UiBridgeClient {
     const id = `rpc_${++this.seq}`;
     const payload = JSON.stringify({ id, method, params: params ?? {} });
     return new Promise<T>((resolve, reject) => {
+      const timeoutMs = method === 'app.getBootstrap' ? 15000 : 300000;
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`RPC timed out: ${method}`));
+      }, timeoutMs);
       this.pending.set(id, {
+        timer,
         resolve: (v) => resolve(v as T),
         reject,
       });
-      window.chrome!.webview!.postMessage(payload);
+      try {
+        window.chrome!.webview!.postMessage(payload);
+      } catch (error) {
+        window.clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -106,7 +119,7 @@ class UiBridgeClient {
     const isZh = navigator.language.toLowerCase().startsWith('zh');
     this.mockState = {
       needsOnboarding: false,
-      appVersion: '2.0.0',
+      appVersion: '2.0.1',
       runtimeInfo: '.NET 8.0 | win-x64 | WebView2 Showcase',
       paths: {
         base: 'C:\\Users\\Player\\AppData\\Local\\BaBaBooeyStrap',
@@ -165,7 +178,7 @@ class UiBridgeClient {
           cleanRobloxCrashDumps: false,
           cleanerStatusText: '142 MB ready to reclaim',
           isCleaning: false,
-          appUpdateStatusText: 'Up to date (2.0.0)',
+          appUpdateStatusText: 'Up to date (2.0.1)',
           isCheckingAppUpdate: false,
           liveLogs: [
             '[17:04:11] [INFO] Core.Bootstrapper: CDN mirror setup.rbxcdn.com selected (14ms)',

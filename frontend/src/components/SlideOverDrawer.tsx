@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
 import type { AnimationIntensity, UiStyle } from '../bridge/types';
@@ -16,6 +16,12 @@ interface SlideOverDrawerProps {
   footer?: ReactNode;
 }
 
+function showDrawer(element: HTMLDialogElement | null) {
+  if (!element) return;
+  element.showModal();
+  return () => element.close();
+}
+
 export function SlideOverDrawer({
   open,
   onClose,
@@ -27,13 +33,23 @@ export function SlideOverDrawer({
   children,
   footer,
 }: SlideOverDrawerProps) {
+  const titleId = useId();
   const spring = getSpringConfig(skin);
   const reduced = intensity === 'Reduced';
 
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex justify-end">
+        <dialog
+          ref={showDrawer}
+          aria-labelledby={titleId}
+          aria-modal="true"
+          className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none border-0 bg-transparent p-0 text-inherit backdrop:bg-transparent open:flex open:justify-end"
+          onCancel={(event) => {
+            event.preventDefault();
+            onClose();
+          }}
+        >
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -59,7 +75,7 @@ export function SlideOverDrawer({
               style={{ borderColor: 'var(--ui-border)' }}
             >
               <div>
-                <h2 className="font-display text-lg font-bold tracking-tight text-[var(--ui-text)]">{title}</h2>
+                <h2 id={titleId} className="font-display text-lg font-bold tracking-tight text-[var(--ui-text)]">{title}</h2>
                 {subtitle && <p className="mt-0.5 text-xs text-[var(--ui-text-muted)]">{subtitle}</p>}
               </div>
               <button
@@ -83,7 +99,7 @@ export function SlideOverDrawer({
               </div>
             )}
           </motion.aside>
-        </div>
+        </dialog>
       )}
     </AnimatePresence>
   );

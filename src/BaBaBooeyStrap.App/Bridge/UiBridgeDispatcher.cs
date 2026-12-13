@@ -50,7 +50,8 @@ public sealed class UiBridgeDispatcher : IDisposable
     private readonly Action<AppUpdateInfo>? _onOpenUpdateDialog;
     private readonly IWasapiAudioController? _audioController;
 
-    private readonly List<(string UndoId, Dictionary<string, JsonElement> ReversePatch)> _undoStack = [];
+    private sealed record UndoField(JsonElement Before, JsonElement After);
+    private readonly List<(string UndoId, Dictionary<string, UndoField> Fields)> _undoStack = [];
     private readonly object _undoLock = new();
     private readonly ConcurrentDictionary<int, bool> _mutedPids = new();
     private readonly System.Threading.Timer? _liveTickTimer;
@@ -1283,7 +1284,13 @@ public sealed class UiBridgeDispatcher : IDisposable
             undoId = Guid.NewGuid().ToString("N")[..10];
             lock (_undoLock)
             {
-                _undoStack.Add((undoId, reversePatch));
+                var fields = new Dictionary<string, UndoField>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (key, before) in reversePatch)
+                {
+                    if (TryCaptureCurrentField(key, out var after))
+                        fields[key] = new UndoField(before, after);
+                }
+                _undoStack.Add((undoId, fields));
                 if (_undoStack.Count > MaxUndoDepth)
                 {
                     _undoStack.RemoveAt(0);
@@ -1309,12 +1316,19 @@ public sealed class UiBridgeDispatcher : IDisposable
                 : _undoStack.FindLastIndex(u => string.Equals(u.UndoId, undoId, StringComparison.OrdinalIgnoreCase));
             if (idx >= 0)
             {
-                reverse = _undoStack[idx].ReversePatch;
+                reverse = new(StringComparer.OrdinalIgnoreCase);
+                foreach (var (key, field) in _undoStack[idx].Fields)
+                {
+                    if (_undoStack.Skip(idx + 1).Any(entry => entry.Fields.ContainsKey(key))) continue;
+                    if (TryCaptureCurrentField(key, out var current) &&
+                        current.GetRawText() == field.After.GetRawText())
+                        reverse[key] = field.Before;
+                }
                 _undoStack.RemoveAt(idx);
             }
         }
 
-        if (reverse != null)
+        if (reverse is { Count: > 0 })
         {
             bool? syncHudState = null;
             bool? syncTrayVisible = null;
@@ -1339,7 +1353,7 @@ public sealed class UiBridgeDispatcher : IDisposable
             ApplyRuntimeSettingSideEffects(syncHudState, syncTrayVisible, syncBackgroundPrefetch, syncDevMode);
         }
 
-        return new { undone = reverse != null, state = BuildStateSnapshot() };
+        return new { undone = reverse is { Count: > 0 }, state = BuildStateSnapshot() };
     }
 
     private object CompleteOnboarding(JsonElement? parameters)
@@ -2353,21 +2367,25 @@ public sealed class UiBridgeDispatcher : IDisposable
         ?? _vm.AccountManagement.AccountItems.FirstOrDefault(i => i.IsPrimary)
         ?? _vm.AccountManagement.AccountItems.FirstOrDefault();
 
+    internal static RunningRobloxInstance? FindHopInstance(
+        AccountItem? account, IEnumerable<RunningRobloxInstance> instances)
+    {
+        if (account == null) return null;
+
+        return instances.FirstOrDefault(instance =>
+        {
+            if (instance.AccountId is Guid id && id != Guid.Empty)
+                return id == account.Id;
+            if (instance.UserId is > 0 && account.Account.UserId > 0)
+                return instance.UserId == account.Account.UserId;
+            return !string.IsNullOrWhiteSpace(account.Username) &&
+                string.Equals(instance.Username, account.Username, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
     private async Task CloseExistingInstanceForHopAsync(AccountItem? resolvedAcc, CancellationToken ct)
     {
-        var instances = _vm.AccountManagement.RunningInstances.ToList();
-        if (instances.Count == 0) return;
-
-        RunningRobloxInstance? targetInst = null;
-        if (resolvedAcc != null)
-        {
-            targetInst = instances.FirstOrDefault(r =>
-                r.AccountId == resolvedAcc.Id ||
-                (resolvedAcc.Account.UserId > 0 && r.UserId == resolvedAcc.Account.UserId) ||
-                string.Equals(r.Username, resolvedAcc.Username, StringComparison.OrdinalIgnoreCase));
-        }
-
-        targetInst ??= instances.FirstOrDefault(r => r.IsFocused) ?? instances.FirstOrDefault();
+        var targetInst = FindHopInstance(resolvedAcc, _vm.AccountManagement.RunningInstances);
         if (targetInst == null) return;
 
         try
