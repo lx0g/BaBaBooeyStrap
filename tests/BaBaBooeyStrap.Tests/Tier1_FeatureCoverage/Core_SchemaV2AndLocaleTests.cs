@@ -21,11 +21,11 @@ namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 public sealed class Core_SchemaV2AndLocaleTests
 {
     // =========================================================================
-    // Feature #1: Version 2.0.1 Metadata, Settings v2, Migration, ProfileTransferService
+    // Feature #1: Version 2.0.2 Metadata, Settings v2, Migration, ProfileTransferService
     // =========================================================================
 
     [Fact]
-    public void F01_AssemblyMetadata_ProductAndVersions_Are201()
+    public void F01_AssemblyMetadata_ProductAndVersions_Are202()
     {
         Assembly[] assemblies =
         [
@@ -36,10 +36,10 @@ public sealed class Core_SchemaV2AndLocaleTests
 
         foreach (Assembly asm in assemblies)
         {
-            asm.GetName().Version.Should().Be(new Version(2, 0, 1, 0), $"assembly {asm.GetName().Name} must report 2.0.1.0");
+            asm.GetName().Version.Should().Be(new Version(2, 0, 2, 0), $"assembly {asm.GetName().Name} must report 2.0.2.0");
             string? infoVersion = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
             infoVersion.Should().NotBeNullOrWhiteSpace();
-            infoVersion!.Should().StartWith("2.0.1");
+            infoVersion!.Should().StartWith("2.0.2");
         }
     }
 
@@ -190,7 +190,7 @@ public sealed class Core_SchemaV2AndLocaleTests
 
         var imported = ProfileTransferService.ImportFromFile(bundlePath);
         imported.SchemaVersion.Should().Be(ProfileBundle.CurrentSchemaVersion);
-        imported.AppVersion.Should().Be("2.0.1");
+        imported.AppVersion.Should().Be("2.0.2");
         imported.SavedTargets.Should().ContainSingle(t => t.Name == "PublicPlace");
         imported.Settings.ThemePalette.Should().Be(ThemePalette.SakuraInk);
         imported.Settings.ExperienceProfiles.Should().ContainSingle();
