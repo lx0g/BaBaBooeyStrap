@@ -31,10 +31,9 @@ public class LaunchSettings
     public LaunchFlag VersionFlag { get; } = new("version");
     public LaunchFlag ChannelFlag { get; } = new("channel");
     public LaunchFlag ForceFlag { get; } = new("force");
-    public LaunchFlag BloxshadeFlag { get; } = new("bloxshade");
     public LaunchFlag HoldFlag { get; } = new("hold");
     public LaunchFlag AccountFlag { get; } = new("account");
-    public LaunchFlag TargetFlag { get; } = new("target");
+    public LaunchFlag TargetFlag { get; } = new("target,placeid,place-id");
     public LaunchFlag JobIdFlag { get; } = new("jobid,job-id");
     public LaunchFlag NoHoldFlag { get; } = new("nohold,no-hold");
     public LaunchFlag DetachFlag { get; } = new("detach");
@@ -73,7 +72,6 @@ public class LaunchSettings
         RegisterFlag(flagMap, VersionFlag);
         RegisterFlag(flagMap, ChannelFlag);
         RegisterFlag(flagMap, ForceFlag);
-        RegisterFlag(flagMap, BloxshadeFlag);
         RegisterFlag(flagMap, HoldFlag);
         RegisterFlag(flagMap, AccountFlag);
         RegisterFlag(flagMap, TargetFlag);
@@ -146,7 +144,18 @@ public class LaunchSettings
                 continue;
             }
 
-            string flagName = token.TrimStart('-');
+            string flagPart = token.TrimStart('-');
+            if (string.IsNullOrEmpty(flagPart)) continue;
+
+            string flagName = flagPart;
+            string? inlineValue = null;
+            int eqIdx = flagPart.IndexOf('=');
+            if (eqIdx > 0)
+            {
+                flagName = flagPart[..eqIdx];
+                inlineValue = flagPart[(eqIdx + 1)..];
+            }
+
             if (flagMap.TryGetValue(flagName, out var targetFlag))
             {
                 targetFlag.Active = true;
@@ -158,12 +167,22 @@ public class LaunchSettings
                                     ReferenceEquals(targetFlag, TargetFlag) ||
                                     ReferenceEquals(targetFlag, JobIdFlag);
 
-                if (expectsValue && i < args.Length - 1)
+                if (expectsValue)
                 {
-                    string next = args[i + 1];
-                    if (!next.StartsWith('-') || ReferenceEquals(targetFlag, TargetFlag))
+                    if (inlineValue != null)
                     {
-                        targetFlag.Data = args[++i];
+                        if (!string.IsNullOrEmpty(inlineValue))
+                        {
+                            targetFlag.Data = inlineValue;
+                        }
+                    }
+                    else if (i < args.Length - 1)
+                    {
+                        string next = args[i + 1];
+                        if (!next.StartsWith('-'))
+                        {
+                            targetFlag.Data = args[++i];
+                        }
                     }
                 }
             }

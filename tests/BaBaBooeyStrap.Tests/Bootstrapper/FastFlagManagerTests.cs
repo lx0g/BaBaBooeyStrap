@@ -79,8 +79,8 @@ public sealed class FastFlagManagerTests : IDisposable
         string rawJson = File.ReadAllText(_settingsPath, Encoding.UTF8);
         using (var doc = JsonDocument.Parse(rawJson))
         {
-            doc.RootElement.GetProperty("FFlagTestBool").GetString().Should().Be("True");
-            doc.RootElement.GetProperty("FIntTestInt").GetString().Should().Be("240");
+            doc.RootElement.GetProperty("FFlagTestBool").GetBoolean().Should().BeTrue();
+            doc.RootElement.GetProperty("FIntTestInt").GetInt32().Should().Be(240);
         }
 
         // Reload in fresh manager
@@ -345,5 +345,161 @@ public sealed class FastFlagManagerTests : IDisposable
         manager.Flags["FIntSecond"].Should().Be(240L);
         manager.Flags.Should().ContainKey("FStringThird");
         manager.Flags["FStringThird"].Should().Be("UltraGraphics");
+    }
+
+    [Fact]
+    public void Normalize_And_Changed_HandleJsonElementsWhitespaceIntsAndTypeDrift()
+    {
+        var manager = new FastFlagManager(_settingsPath);
+        using var doc = JsonDocument.Parse("{\"b\": true, \"n\": 144, \"s\": \"00123\"}");
+        manager.SetFlag("FFlagFromJson", doc.RootElement.GetProperty("b"));
+        manager.SetFlag("FIntFromJson", doc.RootElement.GetProperty("n"));
+        manager.SetFlag("FStringPadded", doc.RootElement.GetProperty("s"));
+        manager.SetFlag("FIntWhitespace", " 240 ");
+        manager.SetFlag("UnknownTypeDrift", "True");
+        manager.Save();
+
+        manager.Changed.Should().BeFalse();
+        manager.Flags["FFlagFromJson"].Should().Be(true);
+        manager.Flags["FIntFromJson"].Should().Be(144L);
+        manager.Flags["FStringPadded"].Should().Be("00123");
+        manager.Flags["FIntWhitespace"].Should().Be(240L);
+
+        // Changing runtime type on Unknown-prefix key from string "True" to bool true must mark Changed == true
+        manager.SetFlag("UnknownTypeDrift", true);
+        manager.Changed.Should().BeTrue();
+
+        // Reload and verify int 4 vs long 4L equality does not falsely mark Changed == true
+        manager.Load();
+        manager.SetFlag("FIntWhitespace", 240);
+        manager.Changed.Should().BeFalse();
+    }
+
+    [Fact]
+    public void ApplyPreset_CuratedGallery_SupportsOpenGLTextureQualityLightingFontAndFps()
+    {
+        var manager = new FastFlagManager(_settingsPath);
+
+        // 3-way Rendering API mutual exclusion
+        manager.ApplyPreset("Rendering.Mode.OpenGL", true);
+        manager.Flags.Should().ContainKey("FFlagDebugGraphicsPreferOpenGL");
+        manager.Flags.Should().NotContainKey("FFlagDebugGraphicsPreferD3D11");
+        manager.Flags.Should().NotContainKey("FFlagDebugGraphicsPreferVulkan");
+
+        manager.ApplyPreset("Rendering.Mode.Vulkan", true);
+        manager.Flags.Should().ContainKey("FFlagDebugGraphicsPreferVulkan");
+        manager.Flags.Should().NotContainKey("FFlagDebugGraphicsPreferOpenGL");
+
+        // Compound TextureQuality preset
+        manager.ApplyPreset("Rendering.TextureQuality", 2);
+        manager.Flags["DFFlagTextureQualityOverrideEnabled"].Should().Be(true);
+        manager.Flags["DFIntTextureQualityOverride"].Should().Be(2);
+
+        manager.ApplyPreset("Rendering.TextureQuality", 99);
+        manager.Flags["DFIntTextureQualityOverride"].Should().Be(3);
+
+        manager.ApplyPreset("Rendering.TextureQuality", false);
+        manager.Flags.Should().NotContainKey("DFFlagTextureQualityOverrideEnabled");
+        manager.Flags.Should().NotContainKey("DFIntTextureQualityOverride");
+
+        // 3-way Lighting Technology mutual exclusion
+        manager.ApplyPreset("Rendering.Lighting.Voxel", true);
+        manager.Flags.Should().ContainKey("DFFlagDebugRenderForceTechnologyVoxel");
+        manager.ApplyPreset("Rendering.Lighting.ShadowMap", true);
+        manager.Flags.Should().ContainKey("DFFlagDebugForceFutureIsBrightPhase2");
+        manager.Flags.Should().NotContainKey("DFFlagDebugRenderForceTechnologyVoxel");
+        manager.ApplyPreset("Rendering.Lighting.Future", true);
+        manager.Flags.Should().ContainKey("FFlagDebugForceFutureIsBrightPhase3");
+        manager.Flags.Should().NotContainKey("DFFlagDebugForceFutureIsBrightPhase2");
+        manager.ApplyPreset("Rendering.Lighting.DisablePostFX", true);
+        manager.Flags["FFlagDisablePostFx"].Should().Be(true);
+
+        // Font size padding & FPS / Clouds / Telemetry
+        manager.ApplyPreset("UI.FontSizePadding", 120);
+        manager.Flags["FIntFontSizePadding"].Should().Be(32);
+        manager.ApplyPreset("System.TargetFps", 5000);
+        manager.Flags["DFIntTaskSchedulerTargetFps"].Should().Be(1000);
+        manager.ApplyPreset("System.DisplayFps", true);
+        manager.Flags["FFlagDebugDisplayFPS"].Should().Be(true);
+        manager.ApplyPreset("Rendering.Clouds.Disable", true);
+        manager.Flags["FFlagRenderNoClouds"].Should().Be(true);
+        manager.ApplyPreset("Telemetry.DisableV2Counter", true);
+        manager.Flags["FFlagDebugDisableTelemetryV2Counter"].Should().Be(true);
+
+        // SetPresetEnum & GetPreset use FastFlagPresetCatalog
+        manager.SetPresetEnum("Rendering.Mode", "OpenGL", true);
+        manager.GetPreset("Rendering.Mode.OpenGL").Should().Be("True");
+        manager.GetPreset("Rendering.Mode.Vulkan").Should().BeNull();
+    }
+
+    [Fact]
+    public void Normalize_And_SetFlag_JsonElementInteger_ReturnsInt64AndPreservesUnchangedAfterReload()
+    {
+        using var normalizeDoc = JsonDocument.Parse("{\"i\":42}");
+        object normalized = FastFlagManager.Normalize("FIntA", normalizeDoc.RootElement.GetProperty("i"));
+        normalized.Should().BeOfType<long>().And.Be(42L);
+
+        var manager = new FastFlagManager(_settingsPath);
+        using var setDoc = JsonDocument.Parse("144");
+        manager.SetFlag("DFIntTaskSchedulerTargetFps", setDoc.RootElement);
+        manager.Flags["DFIntTaskSchedulerTargetFps"].Should().BeOfType<long>().And.Be(144L);
+
+        manager.Save();
+        manager.Load();
+        manager.Changed.Should().BeFalse();
+
+        manager.SetFlag("DFIntTaskSchedulerTargetFps", setDoc.RootElement);
+        manager.Changed.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("True")]
+    [InlineData("true")]
+    public void ApplyPreset_TextureQuality_StringTrue_EnablesOverrideWithoutThrowing(string value)
+    {
+        var manager = new FastFlagManager(_settingsPath);
+
+        manager.ApplyPreset("Rendering.TextureQuality", value);
+
+        manager.Flags["DFFlagTextureQualityOverrideEnabled"].Should().Be(true);
+        manager.Flags["DFIntTextureQualityOverride"].Should().Be(3);
+
+        manager.ApplyPreset("Rendering.TextureQuality", "false");
+        manager.Flags.Should().NotContainKey("DFFlagTextureQualityOverrideEnabled");
+        manager.Flags.Should().NotContainKey("DFIntTextureQualityOverride");
+    }
+
+    [Fact]
+    public void ImportJson_SkipsWhitespaceKeys_AndIgnoresNullValues()
+    {
+        var manager = new FastFlagManager(_settingsPath);
+        manager.SetFlag("FFlagExistingNullTarget", true);
+
+        manager.ImportJson("""{"   ": true, "FFlagNull": null, "FFlagExistingNullTarget": null, "FFlagValid": true}""");
+
+        manager.Flags.Should().NotContainKey("");
+        manager.Flags.Should().NotContainKey("   ");
+        manager.Flags.Should().NotContainKey("FFlagNull");
+        manager.Flags.Should().NotContainKey("FFlagExistingNullTarget");
+        manager.Flags.Should().ContainKey("FFlagValid");
+        manager.Flags["FFlagValid"].Should().Be(true);
+    }
+
+    [Fact]
+    public void SetPresetEnum_LightingTechnology_RespectsMutualExclusionGroupAndPreservesNonGroupedFlags()
+    {
+        var manager = new FastFlagManager(_settingsPath);
+        manager.ApplyPreset("Rendering.Lighting.PauseVoxelizer", true);
+        manager.ApplyPreset("Rendering.Lighting.DisablePostFX", true);
+        manager.ApplyPreset("Rendering.Lighting.Voxel", true);
+
+        manager.SetPresetEnum("Rendering.Lighting", "Future", true);
+
+        manager.Flags.Should().ContainKey("FFlagDebugForceFutureIsBrightPhase3");
+        manager.Flags["FFlagDebugForceFutureIsBrightPhase3"].Should().Be(true);
+        manager.Flags.Should().NotContainKey("DFFlagDebugRenderForceTechnologyVoxel");
+        manager.Flags.Should().NotContainKey("DFFlagDebugForceFutureIsBrightPhase2");
+        manager.Flags["DFFlagDebugPauseVoxelizer"].Should().Be(true);
+        manager.Flags["FFlagDisablePostFx"].Should().Be(true);
     }
 }

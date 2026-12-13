@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using BaBaBooeyStrap.Core.Interop;
 using BaBaBooeyStrap.MultiInstance.Abstractions;
 
@@ -6,7 +7,7 @@ namespace BaBaBooeyStrap.MultiInstance;
 
 /// <summary>
 /// Supervises running Roblox client processes, enforces anti-cheat launch throttling delays,
-/// and probes for client main window visibility.
+/// and probes for client main window visibility and Win32 message-pump responsiveness.
 /// </summary>
 public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
 {
@@ -16,6 +17,8 @@ public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
     public static readonly TimeSpan DefaultWindowPollInterval = TimeSpan.FromMilliseconds(250);
 
     private readonly Func<IReadOnlyList<ClientWindowInfo>>? _clientWindowProbe;
+    private readonly Func<nint, uint, bool>? _responsivenessProbe;
+    private readonly IReadOnlyList<string> _processNames;
     private readonly List<int> _trackedPids = new();
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _throttleSemaphore = new(1, 1);
@@ -23,11 +26,74 @@ public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
     private int _disposed;
 
     /// <summary>
-    /// Initializes a process supervisor. Optionally accepts a client window probe delegate for deterministic testing.
+    /// Gets the normalized executable names tracked by this supervisor.
     /// </summary>
-    public ProcessSupervisor(Func<IReadOnlyList<ClientWindowInfo>>? clientWindowProbe = null)
+    public IReadOnlyList<string> ProcessNames => _processNames;
+
+    /// <summary>
+    /// Initializes a process supervisor for a single executable name (defaults to <c>RobloxPlayerBeta</c>).
+    /// Optionally accepts a client window probe delegate for deterministic testing.
+    /// </summary>
+    public ProcessSupervisor(Func<IReadOnlyList<ClientWindowInfo>>? clientWindowProbe = null, string processName = "RobloxPlayerBeta")
+        : this(clientWindowProbe, new[] { processName }, null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a process supervisor tracking one or more executable names.
+    /// </summary>
+    public ProcessSupervisor(
+        Func<IReadOnlyList<ClientWindowInfo>>? clientWindowProbe,
+        IEnumerable<string>? processNames)
+        : this(clientWindowProbe, processNames, null)
+    {
+    }
+
+    internal ProcessSupervisor(
+        Func<IReadOnlyList<ClientWindowInfo>>? clientWindowProbe,
+        IEnumerable<string>? processNames,
+        Func<nint, uint, bool>? responsivenessProbe)
     {
         _clientWindowProbe = clientWindowProbe;
+        _responsivenessProbe = responsivenessProbe;
+        _processNames = NormalizeProcessNames(processNames);
+    }
+
+    private static IReadOnlyList<string> NormalizeProcessNames(IEnumerable<string>? processNames)
+    {
+        if (processNames == null)
+        {
+            return ["RobloxPlayerBeta"];
+        }
+
+        var normalized = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string raw in processNames)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                throw new ArgumentException("Process name cannot be null, empty, or whitespace.", nameof(processNames));
+            }
+
+            string name = Path.GetFileNameWithoutExtension(raw.Trim());
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                throw new ArgumentException($"Invalid process name '{raw}'.", nameof(processNames));
+            }
+
+            if (seen.Add(name))
+            {
+                normalized.Add(name);
+            }
+        }
+
+        if (normalized.Count == 0)
+        {
+            throw new ArgumentException("At least one process name must be provided.", nameof(processNames));
+        }
+
+        return normalized.AsReadOnly();
     }
 
     /// <summary>
@@ -87,9 +153,12 @@ public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
     }
 
     /// <summary>
-    /// Returns sorted ascending PIDs of all running RobloxPlayerBeta processes.
+    /// Returns sorted ascending PIDs of all running configured client processes.
     /// </summary>
-    public IReadOnlyList<int> GetRunningRobloxPids()
+    public IReadOnlyList<int> GetRunningRobloxPids() => GetRunningClientPids(null);
+
+    /// <inheritdoc/>
+    public IReadOnlyList<int> GetRunningClientPids(IEnumerable<string>? processNames = null)
     {
         if (_clientWindowProbe != null)
         {
@@ -102,21 +171,25 @@ public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
                 .AsReadOnly();
         }
 
+        var targets = processNames == null ? _processNames : NormalizeProcessNames(processNames);
         var pids = new List<int>();
-        var processes = Process.GetProcessesByName("RobloxPlayerBeta");
-        foreach (var proc in processes)
+        foreach (string procName in targets)
         {
-            try
+            var processes = Process.GetProcessesByName(procName);
+            foreach (var proc in processes)
             {
-                pids.Add(proc.Id);
-            }
-            catch
-            {
-                // Process exited concurrently
-            }
-            finally
-            {
-                proc.Dispose();
+                try
+                {
+                    pids.Add(proc.Id);
+                }
+                catch
+                {
+                    // Process exited concurrently
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
             }
         }
 
@@ -229,10 +302,19 @@ public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
     /// <summary>
     /// Probes for a newly spawned client's visible main window that does not belong to <paramref name="previousPids"/>.
     /// </summary>
-    public async Task<ClientWindowWaitResult> WaitForNewClientMainWindowAsync(
+    public Task<ClientWindowWaitResult> WaitForNewClientMainWindowAsync(
         IReadOnlySet<int> previousPids,
         TimeSpan? timeout = null,
         TimeSpan? pollInterval = null,
+        CancellationToken ct = default) =>
+        WaitForNewClientMainWindowAsync(previousPids, timeout, pollInterval, windowValidator: null, ct);
+
+    /// <inheritdoc/>
+    public async Task<ClientWindowWaitResult> WaitForNewClientMainWindowAsync(
+        IReadOnlySet<int> previousPids,
+        TimeSpan? timeout,
+        TimeSpan? pollInterval,
+        Func<nint, bool>? windowValidator,
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -256,7 +338,8 @@ public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
             {
                 if (!previousPids.Contains(client.ProcessId) &&
                     client.MainWindowHandle != nint.Zero &&
-                    client.IsVisible)
+                    client.IsVisible &&
+                    (windowValidator == null || windowValidator(client.MainWindowHandle)))
                 {
                     return new ClientWindowWaitResult(
                         WindowReady: true,
@@ -282,6 +365,122 @@ public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
                 await Task.Delay(delay, ct).ConfigureAwait(false);
             }
         }
+    }
+
+    /// <inheritdoc/>
+    public async Task<ClientReadinessResult> WaitForClientReadyAsync(
+        int pid,
+        ClientReadinessOptions? options = null,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (pid <= 0)
+        {
+            return new ClientReadinessResult(false, nint.Zero, false, TimeSpan.Zero, false);
+        }
+
+        var effectiveTimeout = options?.Timeout ?? DefaultWindowWaitTimeout;
+        var effectivePoll = options?.PollInterval ?? TimeSpan.FromMilliseconds(50);
+        if (effectivePoll <= TimeSpan.Zero)
+        {
+            effectivePoll = TimeSpan.FromMilliseconds(50);
+        }
+
+        uint msgTimeoutMs = options?.MessageTimeoutMs is > 0 ? options.MessageTimeoutMs : 200;
+        bool requireRobloxClass = options?.RequireRobloxWindowClass ?? true;
+        Func<nint, bool>? validator = options?.WindowValidator;
+
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            nint candidateHwnd = nint.Zero;
+            if (_clientWindowProbe != null)
+            {
+                var match = _clientWindowProbe().FirstOrDefault(c =>
+                    c.ProcessId == pid &&
+                    c.MainWindowHandle != nint.Zero &&
+                    c.IsVisible &&
+                    (validator == null || validator(c.MainWindowHandle)));
+
+                if (match != null)
+                {
+                    candidateHwnd = match.MainWindowHandle;
+                }
+            }
+            else
+            {
+                candidateHwnd = FindMainWindowForProcess(pid, hwnd =>
+                    (!requireRobloxClass || IsRobloxClientWindowClass(hwnd)) &&
+                    (validator == null || validator(hwnd)));
+            }
+
+            if (candidateHwnd != nint.Zero)
+            {
+                bool responsive = _responsivenessProbe != null
+                    ? _responsivenessProbe(candidateHwnd, msgTimeoutMs)
+                    : (_clientWindowProbe != null || ProbeWindowResponsiveness(candidateHwnd, msgTimeoutMs));
+
+                if (responsive)
+                {
+                    return new ClientReadinessResult(
+                        Ready: true,
+                        MainWindowHandle: candidateHwnd,
+                        MessagePumpResponsive: true,
+                        Elapsed: sw.Elapsed,
+                        TimedOut: false);
+                }
+            }
+
+            if (sw.Elapsed >= effectiveTimeout)
+            {
+                return new ClientReadinessResult(
+                    Ready: false,
+                    MainWindowHandle: candidateHwnd,
+                    MessagePumpResponsive: false,
+                    Elapsed: sw.Elapsed,
+                    TimedOut: true);
+            }
+
+            var remaining = effectiveTimeout - sw.Elapsed;
+            var delay = remaining < effectivePoll ? remaining : effectivePoll;
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    public static bool ProbeWindowResponsiveness(nint hWnd, uint timeoutMs = 200)
+    {
+        if (hWnd == nint.Zero || !User32.IsWindow(hWnd))
+        {
+            return false;
+        }
+
+        nint sent = User32.SendMessageTimeoutW(
+            hWnd,
+            0 /* WM_NULL */,
+            nint.Zero,
+            nint.Zero,
+            User32.SMTO_ABORTIFHUNG,
+            timeoutMs,
+            out _);
+
+        return sent != nint.Zero;
+    }
+
+    private static bool IsRobloxClientWindowClass(nint hWnd)
+    {
+        var sb = new StringBuilder(64);
+        int len = User32.GetClassNameW(hWnd, sb, sb.Capacity);
+        if (len <= 0)
+        {
+            return false;
+        }
+
+        return string.Equals(sb.ToString(0, len), "WINDOWSCLIENT", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -313,26 +512,46 @@ public sealed class ProcessSupervisor : IProcessSupervisor, IDisposable
         return matchingHwnd;
     }
 
-    private static IReadOnlyList<ClientWindowInfo> DefaultGetClientWindows()
+    private IReadOnlyList<ClientWindowInfo> DefaultGetClientWindows()
     {
         var list = new List<ClientWindowInfo>();
-        var processes = Process.GetProcessesByName("RobloxPlayerBeta");
-        foreach (var proc in processes)
+        var seenPids = new HashSet<int>();
+
+        foreach (string procName in _processNames)
         {
-            try
+            var processes = Process.GetProcessesByName(procName);
+            foreach (var proc in processes)
             {
-                proc.Refresh();
-                var hwnd = proc.MainWindowHandle;
-                var visible = hwnd != nint.Zero && User32.IsWindowVisible(hwnd);
-                list.Add(new ClientWindowInfo(proc.Id, hwnd, visible));
-            }
-            catch
-            {
-                // Process may have exited between enumeration and query
-            }
-            finally
-            {
-                proc.Dispose();
+                try
+                {
+                    int pid = proc.Id;
+                    if (!seenPids.Add(pid))
+                    {
+                        continue;
+                    }
+
+                    proc.Refresh();
+                    var hwnd = proc.MainWindowHandle;
+                    if (hwnd == nint.Zero)
+                    {
+                        hwnd = FindMainWindowForProcess(pid, IsRobloxClientWindowClass);
+                        if (hwnd == nint.Zero)
+                        {
+                            hwnd = FindMainWindowForProcess(pid);
+                        }
+                    }
+
+                    var visible = hwnd != nint.Zero && User32.IsWindowVisible(hwnd);
+                    list.Add(new ClientWindowInfo(pid, hwnd, visible));
+                }
+                catch
+                {
+                    // Process may have exited between enumeration and query
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
             }
         }
 

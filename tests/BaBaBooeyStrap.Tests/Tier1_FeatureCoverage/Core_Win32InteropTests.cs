@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using BaBaBooeyStrap.Core.Interop;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
@@ -75,10 +75,10 @@ public sealed class Core_Win32InteropTests : IClassFixture<MockRobloxEnvironment
     public void F5_User32_WindowMetricsAndVisibility_ProbesValidWindowHandles()
     {
         // Arrange: Create a native test window
-        using var window = new NativeTestWindow("ProbeTestWindow", visible: true);
+        using var window = new E2eNativeTestWindow("ProbeTestWindow", visible: true);
 
         // Act
-        bool isVisible = User32.IsWindowVisible(window.Handle);
+        bool isVisible = User32.IsWindowVisible(window.Hwnd);
 
         // Assert
         isVisible.Should().BeTrue();
@@ -108,10 +108,10 @@ public sealed class Core_Win32InteropTests : IClassFixture<MockRobloxEnvironment
     public void F5_User32_SetWindowPosAndStyles_AppliesBorderlessWindowFlags()
     {
         // Arrange: Create a native test window
-        using var window = new NativeTestWindow("StyleTestWindow", visible: true);
+        using var window = new E2eNativeTestWindow("StyleTestWindow", visible: true);
 
         // Act: Probe window style
-        nint currentStyle = User32.GetWindowLongPtr(window.Handle, User32.GWL_STYLE);
+        nint currentStyle = User32.GetWindowLongPtr(window.Hwnd, User32.GWL_STYLE);
 
         // Assert: style value is readable
         currentStyle.Should().NotBe(nint.Zero);

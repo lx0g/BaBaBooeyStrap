@@ -4,7 +4,8 @@ using System.Windows.Controls;
 using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.App.ViewModels;
 using BaBaBooeyStrap.App.ViewModels.Sections;
-using BaBaBooeyStrap.App.Views.Pages;
+using BaBaBooeyStrap.App.Views;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using BaBaBooeyStrap.Bootstrapper.Mods.Presets;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Models;
@@ -141,19 +142,20 @@ public sealed class MainWindowSubViewModelsTests : IDisposable
     }
 
     [Fact]
-    public void AllNinePages_WithComposedMainWindowViewModel_MeasureAndArrangeCleanlyOnStaThread()
+    public async Task MainWindowShell_AndBridge_ComposeCleanlyWithMainWindowViewModelOnStaThread()
     {
         Exception? threadEx = null;
         var bindingWarnings = new List<string>();
-        int renderedPages = 0;
+        bool bootstrapValid = false;
+        bool embeddedWebUiAvailable = false;
 
-        var thread = new Thread(() =>
+        await StaWpfRunner.RunAsync(async () =>
         {
-            Window? host = null;
             var traceListener = new BindingWarningListener(bindingWarnings);
             PresentationTraceSources.DataBindingSource.Listeners.Add(traceListener);
             PresentationTraceSources.DataBindingSource.Switch.Level = SourceLevels.Error | SourceLevels.Warning;
 
+            MainWindow? window = null;
             try
             {
                 _ = System.IO.Packaging.PackUriHelper.UriSchemePack;
@@ -169,36 +171,32 @@ public sealed class MainWindowSubViewModelsTests : IDisposable
                     stateManager: stateMgr,
                     robloxStateManager: robloxStateMgr);
 
-                host = new Window { Width = 1120, Height = 740 };
-                host.Resources.MergedDictionaries.Add(new ThemesDictionary { Theme = ApplicationTheme.Dark });
-                host.Resources.MergedDictionaries.Add(new ControlsDictionary());
-                host.Resources.MergedDictionaries.Add(new ResourceDictionary
+                embeddedWebUiAvailable = MainWindow.IsWebUiEmbeddedResourceAvailable();
+                window = new MainWindow(vm, settingsMgr, stateMgr, paths: paths, skipWebViewInit: true)
+                {
+                    Width = 1120,
+                    Height = 740,
+                    Left = -8000,
+                    Top = -8000,
+                    ShowActivated = false,
+                    ShowInTaskbar = false
+                };
+                window.Resources.MergedDictionaries.Add(new ThemesDictionary { Theme = ApplicationTheme.Dark });
+                window.Resources.MergedDictionaries.Add(new ControlsDictionary());
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary
                 {
                     Source = new Uri("pack://application:,,,/BaBaBooeyStrap;component/Resources/Styles/AppResources.xaml", UriKind.Absolute)
                 });
 
-                Page[] pages =
-                {
-                    new AccountsPage(),
-                    new FastFlagsPage(),
-                    new ModsPage(),
-                    new AppearancePage(),
-                    new BehaviourPage(),
-                    new ChannelPage(),
-                    new GlobalSettingsPage(),
-                    new ShortcutsPage(),
-                    new AboutPage()
-                };
+                window.Show();
+                StaWpfRunner.PumpDispatcher();
+                window.UpdateLayout();
 
-                foreach (var page in pages)
-                {
-                    page.DataContext = vm;
-                    host.Content = page;
-                    page.Measure(new Size(1120, 740));
-                    page.Arrange(new Rect(0, 0, 1120, 740));
-                    page.UpdateLayout();
-                    renderedPages++;
-                }
+                string rawBootstrap = await window.Bridge.HandleMessageAsync("""{"id":"b1","method":"app.getBootstrap"}""");
+                string rawState = await window.Bridge.HandleMessageAsync("""{"id":"s1","method":"app.getState"}""");
+                bootstrapValid = rawBootstrap.Contains("\"ok\":true", StringComparison.Ordinal)
+                    && rawState.Contains("\"ok\":true", StringComparison.Ordinal)
+                    && ReferenceEquals(window.DataContext, vm);
 
                 vm.DetachLocalization();
             }
@@ -209,17 +207,14 @@ public sealed class MainWindowSubViewModelsTests : IDisposable
             finally
             {
                 PresentationTraceSources.DataBindingSource.Listeners.Remove(traceListener);
-                if (host != null) host.Content = null;
+                window?.ForceClose();
             }
         });
 
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join(TimeSpan.FromSeconds(25));
-
         threadEx.Should().BeNull();
-        renderedPages.Should().Be(9);
-        bindingWarnings.Should().BeEmpty("all XAML bindings across all 9 pages must resolve cleanly against MainWindowViewModel sub-ViewModels");
+        embeddedWebUiAvailable.Should().BeTrue("single-file embedded WebUI HTML must be packaged in assembly resources");
+        bootstrapValid.Should().BeTrue();
+        bindingWarnings.Should().BeEmpty("MainWindow host shell and ViewModel must compose with zero binding warnings");
     }
 
     [Fact]

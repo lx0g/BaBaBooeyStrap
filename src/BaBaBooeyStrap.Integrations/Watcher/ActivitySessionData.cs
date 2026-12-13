@@ -14,6 +14,11 @@ public sealed class ActivityWatcherOptions
     public TimeSpan DirectoryScanWindow { get; init; } = TimeSpan.FromSeconds(15);
     public Func<string, bool>? ExcludedLogFilePredicate { get; init; }
     public bool LockToFirstSelectedLogFile { get; init; } = false;
+    public int? ProcessId { get; init; }
+    public DateTime? ProcessStartedUtc { get; init; }
+    public long? ExpectedUserId { get; init; }
+    public TimeSpan LaunchMatchWindow { get; init; } = TimeSpan.FromMinutes(2);
+    public TimeSpan ConcurrentYieldGrace { get; init; } = TimeSpan.FromSeconds(3);
 }
 
 public sealed class ActivitySessionData

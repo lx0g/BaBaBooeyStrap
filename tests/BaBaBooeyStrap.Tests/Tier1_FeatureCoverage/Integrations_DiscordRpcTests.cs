@@ -1,8 +1,11 @@
+using BaBaBooeyStrap.Integrations.Discord;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
+[Trait("Tier", "Tier1")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F17")]
 public sealed class Integrations_DiscordRpcTests
 {
     [Fact]
@@ -13,14 +16,23 @@ public sealed class Integrations_DiscordRpcTests
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
 
         // Act
-        bool connected = await client.ConnectAsync(TimeSpan.FromSeconds(3));
+        bool connected = await client.ConnectAsync();
 
         // Assert
         connected.Should().BeTrue();
         client.IsConnected.Should().BeTrue();
+        bool gotHandshake = await server.WaitForFrameAsync(
+            f => f.Opcode == 0 && f.Json.Contains(DiscordRpcOptions.DefaultClientId),
+            TimeSpan.FromSeconds(2));
+        gotHandshake.Should().BeTrue();
     }
 
     [Fact]
@@ -31,14 +43,31 @@ public sealed class Integrations_DiscordRpcTests
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
-        await client.ConnectAsync(TimeSpan.FromSeconds(3));
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
 
         // Act
-        await client.SetActivityAsync("Playing Blox Fruits", "Level 2500");
+        await client.UpdatePresenceAsync(new DiscordActivity(
+            Details: "Playing Blox Fruits",
+            State: "Level 2500",
+            LargeImageKey: null,
+            LargeImageText: null,
+            SmallImageKey: null,
+            SmallImageText: null,
+            StartTimestamps: null,
+            JoinSecret: null,
+            DeepLinkUrl: null));
 
         // Assert
-        bool received = await server.WaitForMessageAsync(m => m.Contains("Playing Blox Fruits"), TimeSpan.FromSeconds(3));
+        bool received = await server.WaitForMessageAsync(
+            m => m.Contains("SET_ACTIVITY") && m.Contains("Playing Blox Fruits") && m.Contains("Level 2500"),
+            TimeSpan.FromSeconds(3));
         received.Should().BeTrue();
     }
 
@@ -50,14 +79,23 @@ public sealed class Integrations_DiscordRpcTests
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
-        await client.ConnectAsync(TimeSpan.FromSeconds(3));
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            HideButtons = false,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
 
         // Act
-        await client.SetActivityAsync("In Game", "Playing", placeId: 1818, hideButtons: false);
+        await client.UpdatePresenceForPlaceAsync(placeId: 1818, jobId: "job-btn-1", serverDetails: "Playing");
 
         // Assert
-        bool received = await server.WaitForMessageAsync(m => m.Contains("roblox://experiences/start?placeId=1818"), TimeSpan.FromSeconds(3));
+        bool received = await server.WaitForMessageAsync(
+            m => m.Contains("Join server") && m.Contains("roblox://experiences/start?placeId=1818&gameInstanceId=job-btn-1"),
+            TimeSpan.FromSeconds(3));
         received.Should().BeTrue();
     }
 
@@ -69,14 +107,21 @@ public sealed class Integrations_DiscordRpcTests
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
-        await client.ConnectAsync(TimeSpan.FromSeconds(3));
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            HideButtons = true,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
 
         // Act
-        await client.SetActivityAsync("In Private Session", "Grinding", placeId: 1818, hideButtons: true);
+        await client.UpdatePresenceForPlaceAsync(placeId: 1818, serverDetails: "Grinding");
 
         // Assert
-        bool received = await server.WaitForMessageAsync(m => m.Contains("In Private Session"), TimeSpan.FromSeconds(3));
+        bool received = await server.WaitForMessageAsync(m => m.Contains("Grinding"), TimeSpan.FromSeconds(3));
         received.Should().BeTrue();
         server.ReceivedMessages.Any(m => m.Contains("\"buttons\":")).Should().BeFalse();
     }
@@ -89,8 +134,14 @@ public sealed class Integrations_DiscordRpcTests
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
-        await client.ConnectAsync(TimeSpan.FromSeconds(3));
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
 
         // Act
         await client.ClearPresenceAsync();

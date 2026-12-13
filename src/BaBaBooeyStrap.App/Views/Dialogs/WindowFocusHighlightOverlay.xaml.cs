@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.Core.Interop;
 using BaBaBooeyStrap.Integrations.Window;
 
@@ -68,6 +69,20 @@ public partial class WindowFocusHighlightOverlay : Window
         }
         extras.Add(instance.MonitorBadge);
         ExtraInfoText.Text = string.Join(" · ", extras);
+
+        var tokens = UiSkinVisualTokens.ResolveCurrent(surfaceAlpha: 232);
+        OuterGlowBorder.BorderBrush = tokens.AccentBrush;
+        OuterGlowBorder.Background = UiSkinVisualTokens.FreezeAlpha(tokens.AccentColor, 10);
+        OuterGlowBorder.CornerRadius = new CornerRadius(Math.Min(12, tokens.CornerRadius * 0.5));
+        OuterGlowEffect.Color = tokens.AccentColor;
+        BadgeBorder.Background = tokens.SurfaceBrush;
+        BadgeBorder.BorderBrush = tokens.AccentBrush;
+        BadgeBorder.CornerRadius = new CornerRadius(tokens.CornerRadius);
+        SlotBadge.Background = tokens.AccentBrush;
+        SlotBadge.CornerRadius = new CornerRadius(Math.Max(2, tokens.CornerRadius * 0.45));
+        SlotText.Foreground = tokens.InkBrush;
+        AccountNameText.Foreground = tokens.TextPrimaryBrush;
+        ExtraInfoText.Foreground = tokens.TextMutedBrush;
 
         _holdTimer.Stop();
         BeginAnimation(OpacityProperty, null);
@@ -140,7 +155,7 @@ public partial class WindowFocusHighlightOverlay : Window
         BeginAnimation(OpacityProperty, fadeOut);
     }
 
-    private static bool TryResolveVisibleBounds(nint hwnd, out User32.RECT rect)
+    internal static bool TryResolveVisibleBounds(nint hwnd, out User32.RECT rect)
     {
         if (Dwmapi.DwmGetWindowAttribute(
                 hwnd,

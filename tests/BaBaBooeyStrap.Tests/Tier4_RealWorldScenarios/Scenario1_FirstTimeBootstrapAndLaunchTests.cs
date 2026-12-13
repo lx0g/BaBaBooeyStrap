@@ -2,17 +2,25 @@ using System.IO;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using BaBaBooeyStrap.App.Services.Pipeline;
 using BaBaBooeyStrap.Bootstrapper.Deployment;
 using BaBaBooeyStrap.Bootstrapper.FastFlags;
 using BaBaBooeyStrap.Bootstrapper.Settings;
+using BaBaBooeyStrap.Core.Logging;
+using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Roblox;
+using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 using Xunit;
 
 namespace BaBaBooeyStrap.Tests.Tier4_RealWorldScenarios;
 
+[Trait("Tier", "Tier4")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F04")]
 public sealed class Scenario1_FirstTimeBootstrapAndLaunchTests
 {
     private static string BuildManifestContent(IReadOnlyDictionary<string, byte[]> packages)
@@ -113,10 +121,10 @@ public sealed class Scenario1_FirstTimeBootstrapAndLaunchTests
 
         // 7. CLI Protocol Router Handling (F21)
         string cliUri = "roblox-player:1+launchmode:play+gameinfo:TICKET_ABC123+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3FplaceId%3D1818";
-        var router = new LaunchSettingsRouter(new[] { cliUri });
+        var launchSettings = new LaunchSettings(new[] { cliUri });
 
         // Assertions
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
         File.Exists(Path.Combine(versionDir, "RobloxPlayerBeta.exe")).Should().BeTrue();
         File.Exists(clientSettingsJson).Should().BeTrue();
 
@@ -148,9 +156,9 @@ public sealed class Scenario1_FirstTimeBootstrapAndLaunchTests
 
         File.Exists(clientSettingsJson).Should().BeTrue();
         string json = File.ReadAllText(clientSettingsJson);
-        json.Should().Contain("\"FIntDebugForceMSAASamples\": \"8\"");
-        json.Should().Contain("\"FFlagDebugGraphicsPreferVulkan\": \"True\"");
-        json.Should().Contain("\"DFIntTaskSchedulerTargetFps\": \"240\"");
+        JsonSerializer.Deserialize<JsonElement>(json).GetProperty("FIntDebugForceMSAASamples").GetInt32().Should().Be(8);
+        JsonSerializer.Deserialize<JsonElement>(json).GetProperty("FFlagDebugGraphicsPreferVulkan").GetBoolean().Should().BeTrue();
+        JsonSerializer.Deserialize<JsonElement>(json).GetProperty("DFIntTaskSchedulerTargetFps").GetInt32().Should().Be(240);
 
         GlobalSettingsManager.SetFramerateCap(env.GlobalSettingsXmlPath, 240, lockReadOnly: true);
         File.Exists(env.GlobalSettingsXmlPath).Should().BeTrue();
@@ -235,12 +243,12 @@ public sealed class Scenario1_FirstTimeBootstrapAndLaunchTests
 
         string deepLink = "roblox-player:1+launchmode:play+gameinfo:TICKET_SECRET_999+launchtime:1700000000+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3FplaceId%3D1818";
 
-        LaunchSettingsRouter.IsValidPlayerProtocol(deepLink).Should().BeTrue();
+        PlaceLauncherUriBuilder.IsValidLaunchUri(deepLink).Should().BeTrue();
 
-        var router = new LaunchSettingsRouter(new[] { deepLink });
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
-        router.Settings.RobloxLaunchArgs.Should().Contain("gameinfo:TICKET_SECRET_999");
-        router.Settings.RobloxLaunchArgs.Should().Contain("placeId%3D1818");
+        var launchSettings = new LaunchSettings(new[] { deepLink });
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+        launchSettings.RobloxLaunchArgs.Should().Contain("gameinfo:TICKET_SECRET_999");
+        launchSettings.RobloxLaunchArgs.Should().Contain("placeId%3D1818");
 
         // Validate deployment readiness check: initially not ready
         string exePath = Path.Combine(versionDir, "RobloxPlayerBeta.exe");
@@ -252,5 +260,122 @@ public sealed class Scenario1_FirstTimeBootstrapAndLaunchTests
 
         // Validate deployment readiness check: ready
         File.Exists(exePath).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Scenario1_V2FirstTimeMigration_VersionFallback_MirrorSoft404_AtomicStaging_And_LocaleInjection()
+    {
+        using var sandbox = new TestSandboxPaths();
+        const string versionGuid = "version-s1-v2-e2e";
+
+        // 1. Legacy 1.x Settings.json with restricted channel, Automatic mode, and ForceRobloxLanguage
+        await File.WriteAllTextAsync(sandbox.SettingsFile, """
+            {
+              "Theme": "Dark",
+              "SelectedCustomTheme": "ObsidianLegacy",
+              "CheckAppUpdates": false,
+              "Channel": "zrestricted",
+              "ChannelChangeMode": "Automatic",
+              "Language": "TraditionalChinese",
+              "ForceRobloxLanguage": true,
+              "Locale": "nil",
+              "UseDisableAppPatch": true
+            }
+            """);
+
+        var settingsMgr = new SettingsStore(sandbox.SettingsFile);
+        settingsMgr.Load();
+        settingsMgr.Prop.SettingsVersion.Should().Be(Settings.CurrentSettingsVersion);
+        settingsMgr.Prop.ThemeMode.Should().Be(ThemeMode.Dark);
+        settingsMgr.Prop.CustomThemeName.Should().Be("ObsidianLegacy");
+        settingsMgr.Prop.CheckForAppUpdates.Should().BeFalse();
+        settingsMgr.Prop.ChannelChangeMode.Should().Be(ChannelChangeMode.ForceSwitch);
+
+        // 2. Mock restricted channel 403 -> production fallback + captive-portal soft-404 on mirror[0] -> /version recovery on mirror[1]
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("clientsettings.roblox.com/v2/client-version/WindowsPlayer")
+            .RespondWithJson(new { version = "0.730.0.1", clientVersionUpload = versionGuid });
+        handler.WhenGet("clientsettings.roblox.com/v2/client-version/WindowsPlayer/channel/zrestricted")
+            .RespondWithStatus(HttpStatusCode.Forbidden);
+
+        // setup.rbxcdn.com returns 200 text/html soft-404 captive portal
+        handler.WhenGet("https://setup.rbxcdn.com/versionStudio")
+            .RespondWithString("<html><body>Captive Portal</body></html>", "text/html", HttpStatusCode.OK);
+        handler.WhenGet("https://setup.rbxcdn.com/version")
+            .RespondWithString("<html><body>Captive Portal</body></html>", "text/html", HttpStatusCode.OK);
+
+        // setup-cf.rbxcdn.com returns 404 on /versionStudio and valid version on /version
+        handler.WhenGet("https://setup-cf.rbxcdn.com/versionStudio").RespondWithStatus(HttpStatusCode.NotFound);
+        handler.WhenGet("https://setup-cf.rbxcdn.com/version").RespondWithString("version-healthy-cf");
+
+        // Remaining mirrors unavailable
+        handler.WhenGet("https://setup-ak.rbxcdn.com/").RespondWithStatus(HttpStatusCode.ServiceUnavailable);
+        handler.WhenGet("https://setup-aws.rbxcdn.com/").RespondWithStatus(HttpStatusCode.ServiceUnavailable);
+        handler.WhenGet("https://s3.amazonaws.com/setup.roblox.com/").RespondWithStatus(HttpStatusCode.ServiceUnavailable);
+
+        var packages = new Dictionary<string, byte[]>
+        {
+            ["RobloxApp.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, byte[]> { ["RobloxPlayerBeta.exe"] = [0x4D, 0x5A] }),
+            ["WebView2.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, byte[]> { ["WebView2Loader.dll"] = [0x4D, 0x5A] }),
+            ["ssl.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["cacert.pem"] = "cert" }),
+            ["content-textures3.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["content-terrain.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["content-platform-fonts.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["content-configs.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["content-fonts.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["content-sky.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["content-sounds.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["content-textures2.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["extracontent-luapackages.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["extracontent-translations.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" }),
+            ["shaders.zip"] = MockRobloxEnvironment.CreateZipBytes(new Dictionary<string, string> { ["p.txt"] = "ok" })
+        };
+
+        string manifest = BuildManifestContent(packages);
+        handler.WhenGet($"https://setup-cf.rbxcdn.com/{versionGuid}-rbxPkgManifest.txt").RespondWithString(manifest);
+        foreach (var (name, bytes) in packages)
+        {
+            byte[] captured = bytes;
+            handler.WhenGet($"https://setup-cf.rbxcdn.com/{versionGuid}-{name}")
+                .RespondWith((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(captured) }));
+        }
+
+        using var httpClient = handler.ToHttpClient();
+        var selector = new CdnMirrorSelector(httpClient);
+        var stateMgr = new JsonManager<State>(sandbox.StateFile);
+        var robloxStateMgr = new JsonManager<RobloxState>(sandbox.RobloxStateFile);
+        var context = new BootstrapPipelineContext(new LaunchSettings(), settingsMgr.Prop, isStudio: false);
+
+        // 3. Execute VersionCheckStep & PackageDeploymentStep
+        await new VersionCheckStep(sandbox, settingsMgr, stateMgr, robloxStateMgr, httpClient, Logger.Current, selector)
+            .ExecuteAsync(context);
+
+        context.FailureReason.Should().BeNull();
+        context.Channel.Should().Be("production");
+        settingsMgr.Prop.Channel.Should().Be("production");
+        context.CdnBaseUrl.Should().Be("https://setup-cf.rbxcdn.com");
+
+        await new PackageDeploymentStep(sandbox, stateMgr, robloxStateMgr, httpClient, Logger.Current)
+            .ExecuteAsync(context);
+
+        context.FailureReason.Should().BeNull();
+        string deployedDir = sandbox.GetVersionDirectory(versionGuid);
+        File.Exists(Path.Combine(deployedDir, "RobloxPlayerBeta.exe")).Should().BeTrue();
+        File.Exists(Path.Combine(deployedDir, "AppSettings.xml")).Should().BeTrue();
+        robloxStateMgr.Prop.Player.VersionGuid.Should().Be(versionGuid);
+
+        // 4. Verify RobloxLocaleResolver + PlaceLauncherUriBuilder integration
+        string? effectiveLocale = RobloxLocaleResolver.ResolveEffectiveLocale(settingsMgr.Prop);
+        effectiveLocale.Should().Be("zh_tw");
+
+        var uriBuilder = new PlaceLauncherUriBuilder
+        {
+            PlaceId = 1818,
+            AuthTicket = "ticket_v2_s1",
+            RobloxLocale = effectiveLocale!,
+            GameLocale = effectiveLocale!
+        };
+        string protocolUri = uriBuilder.BuildProtocolUri();
+        protocolUri.Should().Contain("+robloxLocale:zh_tw+gameLocale:zh_tw");
     }
 }

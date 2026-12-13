@@ -36,18 +36,26 @@ public sealed class AsyncRelayCommand : ICommand
 {
     private readonly Func<object?, Task> _execute;
     private readonly Func<object?, bool>? _canExecute;
+    private readonly Action<Exception>? _onException;
     private int _isExecuting;
 
-    public AsyncRelayCommand(Func<Task> execute, Func<bool>? canExecute = null)
-        : this(_ => execute(), canExecute == null ? null : _ => canExecute())
+    public AsyncRelayCommand(
+        Func<Task> execute,
+        Func<bool>? canExecute = null,
+        Action<Exception>? onException = null)
+        : this(_ => execute(), canExecute == null ? null : _ => canExecute(), onException)
     {
         ArgumentNullException.ThrowIfNull(execute);
     }
 
-    public AsyncRelayCommand(Func<object?, Task> execute, Func<object?, bool>? canExecute = null)
+    public AsyncRelayCommand(
+        Func<object?, Task> execute,
+        Func<object?, bool>? canExecute = null,
+        Action<Exception>? onException = null)
     {
         _execute = execute ?? throw new ArgumentNullException(nameof(execute));
         _canExecute = canExecute;
+        _onException = onException;
     }
 
     public bool IsExecuting => Volatile.Read(ref _isExecuting) == 1;
@@ -78,6 +86,7 @@ public sealed class AsyncRelayCommand : ICommand
         catch (Exception ex)
         {
             BaBaBooeyStrap.Core.Logging.Logger.ExceptionStatic("AsyncRelayCommand.Execute", ex);
+            try { _onException?.Invoke(ex); } catch { }
         }
         finally
         {

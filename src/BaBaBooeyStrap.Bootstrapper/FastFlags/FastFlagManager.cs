@@ -4,6 +4,7 @@ using System.Text.Json;
 using BaBaBooeyStrap.Core.FastFlags;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.Core.Models.Enums;
 
 namespace BaBaBooeyStrap.Bootstrapper.FastFlags;
 
@@ -37,7 +38,7 @@ public sealed class FastFlagManager : IFastFlagManager
                 foreach (var (k, v) in _flags)
                 {
                     if (!_originalFlags.TryGetValue(k, out var origVal)) return true;
-                    if (!string.Equals(v?.ToString(), origVal?.ToString(), StringComparison.Ordinal)) return true;
+                    if (!ValuesEqual(v, origVal)) return true;
                 }
                 return false;
             }
@@ -74,7 +75,7 @@ public sealed class FastFlagManager : IFastFlagManager
         }
         ArgumentNullException.ThrowIfNull(value);
 
-        _flags[name.Trim()] = value;
+        _flags[name.Trim()] = Normalize(name.Trim(), value);
     }
 
     private bool RemoveFlagUnlocked(string name)
@@ -180,22 +181,77 @@ public sealed class FastFlagManager : IFastFlagManager
 
     private string ExportJsonUnlocked()
     {
-        var formatted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var kvp in _flags)
-        {
-            formatted[kvp.Key] = kvp.Value switch
-            {
-                IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
-                null => string.Empty,
-                _ => kvp.Value.ToString() ?? string.Empty
-            };
-        }
-
-        return JsonSerializer.Serialize(formatted, new JsonSerializerOptions
+        return JsonSerializer.Serialize(_flags, new JsonSerializerOptions
         {
             WriteIndented = true,
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         });
+    }
+
+    public static object Normalize(string key, object value)
+    {
+        value = UnwrapJsonElement(value);
+        if (value is not string text) return value;
+        var type = FastFlag.InferType(key);
+        if (type == FastFlagType.Boolean && bool.TryParse(text.Trim(), out bool flag)) return flag;
+        if (type == FastFlagType.Integer &&
+            long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long integer))
+            return integer;
+        return text;
+    }
+
+    private static object UnwrapJsonElement(object value)
+    {
+        if (value is not JsonElement el) return value;
+        return el.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Number => el.TryGetInt64(out long l) ? (object)l : el.GetDouble(),
+            JsonValueKind.String => el.GetString() ?? string.Empty,
+            _ => el.ToString()
+        };
+    }
+
+    private static bool ValuesEqual(object? a, object? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null) return false;
+        if (a.GetType() == b.GetType()) return Equals(a, b);
+        if (TryToInt64(a, out long la) && TryToInt64(b, out long lb))
+        {
+            return la == lb;
+        }
+        return false;
+    }
+
+    private static bool TryToInt64(object value, out long result)
+    {
+        switch (value)
+        {
+            case sbyte v: result = v; return true;
+            case byte v: result = v; return true;
+            case short v: result = v; return true;
+            case ushort v: result = v; return true;
+            case int v: result = v; return true;
+            case uint v: result = v; return true;
+            case long v: result = v; return true;
+            case ulong v when v <= long.MaxValue: result = (long)v; return true;
+            default: result = 0; return false;
+        }
+    }
+
+    internal void RestoreFromJson(string json)
+    {
+        var restored = new FastFlagManager(_filePath);
+        restored.ImportJsonUnlocked(json, allowFragmentWrap: false);
+        lock (_lock)
+        {
+            restored.Save();
+            _flags.Clear();
+            foreach (var pair in restored.Flags) _flags.Add(pair.Key, pair.Value);
+            _originalFlags = new(_flags, StringComparer.OrdinalIgnoreCase);
+        }
     }
 
     public void ImportJson(string json)
@@ -258,6 +314,11 @@ public sealed class FastFlagManager : IFastFlagManager
             foreach (var prop in doc.RootElement.EnumerateObject())
             {
                 string key = prop.Name.Trim();
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    continue;
+                }
+
                 switch (prop.Value.ValueKind)
                 {
                     case JsonValueKind.True:
@@ -276,20 +337,11 @@ public sealed class FastFlagManager : IFastFlagManager
                         break;
                     case JsonValueKind.String:
                         string str = prop.Value.GetString()!;
-                        if (bool.TryParse(str, out bool b) &&
-                            string.Equals(str, b.ToString(), StringComparison.OrdinalIgnoreCase))
-                        {
-                            _flags[key] = b;
-                        }
-                        else if (long.TryParse(str, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long l) &&
-                            string.Equals(str, l.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
-                        {
-                            _flags[key] = l;
-                        }
-                        else
-                        {
-                            _flags[key] = str;
-                        }
+                        _flags[key] = Normalize(key, str);
+                        break;
+                    case JsonValueKind.Null:
+                    case JsonValueKind.Undefined:
+                        _flags.Remove(key);
                         break;
                     default:
                         _flags[key] = prop.Value.ToString();
@@ -306,46 +358,149 @@ public sealed class FastFlagManager : IFastFlagManager
 
         lock (_lock)
         {
+            object unwrapped = UnwrapJsonElement(value);
             switch (presetKey.ToLowerInvariant())
             {
                 case "rendering.msaa":
                 case "msaa":
-                    SetFlagUnlocked("FIntDebugForceMSAASamples", value);
+                    SetFlagUnlocked("FIntDebugForceMSAASamples", unwrapped);
                     break;
                 case "rendering.mode.vulkan":
                 case "rendering.vulkan":
                 case "vulkan":
-                    if (TryParseBoolValue(value, out bool vulkanEnabled) && !vulkanEnabled)
+                    if (TryParseBoolValue(unwrapped, out bool vulkanEnabled) && !vulkanEnabled)
                     {
                         RemoveFlagUnlocked("FFlagDebugGraphicsPreferVulkan");
                     }
                     else
                     {
-                        SetFlagUnlocked("FFlagDebugGraphicsPreferVulkan", "True");
+                        SetFlagUnlocked("FFlagDebugGraphicsPreferVulkan", true);
                         RemoveFlagUnlocked("FFlagDebugGraphicsPreferD3D11");
+                        RemoveFlagUnlocked("FFlagDebugGraphicsPreferOpenGL");
                     }
                     break;
                 case "rendering.mode.d3d11":
                 case "rendering.d3d11":
                 case "d3d11":
-                    if (TryParseBoolValue(value, out bool d3d11Enabled) && !d3d11Enabled)
+                    if (TryParseBoolValue(unwrapped, out bool d3d11Enabled) && !d3d11Enabled)
                     {
                         RemoveFlagUnlocked("FFlagDebugGraphicsPreferD3D11");
                     }
                     else
                     {
-                        SetFlagUnlocked("FFlagDebugGraphicsPreferD3D11", "True");
+                        SetFlagUnlocked("FFlagDebugGraphicsPreferD3D11", true);
+                        RemoveFlagUnlocked("FFlagDebugGraphicsPreferVulkan");
+                        RemoveFlagUnlocked("FFlagDebugGraphicsPreferOpenGL");
+                    }
+                    break;
+                case "rendering.mode.opengl":
+                case "rendering.opengl":
+                case "opengl":
+                    if (TryParseBoolValue(unwrapped, out bool openglEnabled) && !openglEnabled)
+                    {
+                        RemoveFlagUnlocked("FFlagDebugGraphicsPreferOpenGL");
+                    }
+                    else
+                    {
+                        SetFlagUnlocked("FFlagDebugGraphicsPreferOpenGL", true);
+                        RemoveFlagUnlocked("FFlagDebugGraphicsPreferD3D11");
                         RemoveFlagUnlocked("FFlagDebugGraphicsPreferVulkan");
                     }
                     break;
+                case "rendering.texturequality":
+                case "texturequality":
+                    if (TryParseBoolValue(unwrapped, out bool texBool))
+                    {
+                        if (!texBool)
+                        {
+                            RemoveFlagUnlocked("DFFlagTextureQualityOverrideEnabled");
+                            RemoveFlagUnlocked("DFIntTextureQualityOverride");
+                        }
+                        else
+                        {
+                            SetFlagUnlocked("DFFlagTextureQualityOverrideEnabled", true);
+                            SetFlagUnlocked("DFIntTextureQualityOverride", 3);
+                        }
+                    }
+                    else
+                    {
+                        int texQuality = Convert.ToInt32(unwrapped, CultureInfo.InvariantCulture);
+                        if (texQuality < 0)
+                        {
+                            RemoveFlagUnlocked("DFFlagTextureQualityOverrideEnabled");
+                            RemoveFlagUnlocked("DFIntTextureQualityOverride");
+                        }
+                        else
+                        {
+                            SetFlagUnlocked("DFFlagTextureQualityOverrideEnabled", true);
+                            SetFlagUnlocked("DFIntTextureQualityOverride", Math.Clamp(texQuality, 0, 3));
+                        }
+                    }
+                    break;
+                case "rendering.lighting.voxel":
+                case "lighting.voxel":
+                case "voxel":
+                    if (TryParseBoolValue(unwrapped, out bool voxelEnabled) && !voxelEnabled)
+                    {
+                        RemoveFlagUnlocked("DFFlagDebugRenderForceTechnologyVoxel");
+                    }
+                    else
+                    {
+                        SetFlagUnlocked("DFFlagDebugRenderForceTechnologyVoxel", true);
+                        RemoveFlagUnlocked("DFFlagDebugForceFutureIsBrightPhase2");
+                        RemoveFlagUnlocked("FFlagDebugForceFutureIsBrightPhase3");
+                    }
+                    break;
+                case "rendering.lighting.shadowmap":
+                case "lighting.shadowmap":
+                case "shadowmap":
+                    if (TryParseBoolValue(unwrapped, out bool shadowEnabled) && !shadowEnabled)
+                    {
+                        RemoveFlagUnlocked("DFFlagDebugForceFutureIsBrightPhase2");
+                    }
+                    else
+                    {
+                        SetFlagUnlocked("DFFlagDebugForceFutureIsBrightPhase2", true);
+                        RemoveFlagUnlocked("DFFlagDebugRenderForceTechnologyVoxel");
+                        RemoveFlagUnlocked("FFlagDebugForceFutureIsBrightPhase3");
+                    }
+                    break;
+                case "rendering.lighting.future":
+                case "lighting.future":
+                case "future":
+                    if (TryParseBoolValue(unwrapped, out bool futureEnabled) && !futureEnabled)
+                    {
+                        RemoveFlagUnlocked("FFlagDebugForceFutureIsBrightPhase3");
+                    }
+                    else
+                    {
+                        SetFlagUnlocked("FFlagDebugForceFutureIsBrightPhase3", true);
+                        RemoveFlagUnlocked("DFFlagDebugRenderForceTechnologyVoxel");
+                        RemoveFlagUnlocked("DFFlagDebugForceFutureIsBrightPhase2");
+                    }
+                    break;
+                case "rendering.lighting.disablepostfx":
+                case "disablepostfx":
+                    SetFlagUnlocked("FFlagDisablePostFx", unwrapped);
+                    break;
+                case "ui.fontsizepadding":
+                case "fontsizepadding":
+                    int padding = Math.Clamp(Convert.ToInt32(unwrapped, CultureInfo.InvariantCulture), 0, 32);
+                    SetFlagUnlocked("FIntFontSizePadding", padding);
+                    break;
+                case "system.targetfps":
+                case "targetfps":
+                    int fps = Math.Clamp(Convert.ToInt32(unwrapped, CultureInfo.InvariantCulture), 0, 1000);
+                    SetFlagUnlocked("DFIntTaskSchedulerTargetFps", fps);
+                    break;
                 case "rendering.frmqualityoverride":
                 case "frmqualityoverride":
-                    int quality = Math.Clamp(Convert.ToInt32(value, CultureInfo.InvariantCulture), 1, 21);
+                    int quality = Math.Clamp(Convert.ToInt32(unwrapped, CultureInfo.InvariantCulture), 1, 21);
                     SetFlagUnlocked("DFIntDebugFRMQualityLevelOverride", quality);
                     break;
                 case "geometry.meshlod":
                 case "meshlod":
-                    int num = Math.Clamp(Convert.ToInt32(value, CultureInfo.InvariantCulture), 0, 3);
+                    int num = Math.Clamp(Convert.ToInt32(unwrapped, CultureInfo.InvariantCulture), 0, 3);
                     SetFlagUnlocked("DFIntCSGLevelOfDetailSwitchingDistanceStatic", num);
                     SetFlagUnlocked("DFIntCSGLevelOfDetailSwitchingDistance", (Math.Clamp(num - 0, 0, 3) + 1) * 250);
                     SetFlagUnlocked("DFIntCSGLevelOfDetailSwitchingDistanceL12", (Math.Clamp(num - 1, 0, 3) + 1) * 250);
@@ -354,14 +509,17 @@ public sealed class FastFlagManager : IFastFlagManager
                     break;
                 case "rendering.disablescaling":
                 case "disablescaling":
-                    SetFlagUnlocked("DFFlagDisableDPIScale", value);
+                    SetFlagUnlocked("DFFlagDisableDPIScale", unwrapped);
                     break;
                 case "rendering.manualfullscreen":
                 case "manualfullscreen":
-                    SetFlagUnlocked("FFlagHandleAltEnterFullscreenManually", value);
+                    SetFlagUnlocked("FFlagHandleAltEnterFullscreenManually", unwrapped);
                     break;
                 default:
-                    SetFlagUnlocked(presetKey, value);
+                    string resolvedKey = FastFlagPresetCatalog.PresetFlags.TryGetValue(presetKey, out string? catalogFlag)
+                        ? catalogFlag
+                        : FastFlagPresets.PresetFlags.GetValueOrDefault(presetKey, presetKey);
+                    SetFlagUnlocked(resolvedKey, unwrapped);
                     break;
             }
         }
@@ -372,7 +530,7 @@ public sealed class FastFlagManager : IFastFlagManager
         ArgumentNullException.ThrowIfNull(prefix);
         lock (_lock)
         {
-            foreach (var item in FastFlagPresets.PresetFlags.Where(x => MatchesPresetPrefix(x.Key, prefix)))
+            foreach (var item in FastFlagPresetCatalog.PresetFlags.Where(x => MatchesPresetPrefix(x.Key, prefix)))
             {
                 if (value == null)
                 {
@@ -393,16 +551,41 @@ public sealed class FastFlagManager : IFastFlagManager
         string fullTarget = prefix + "." + target;
         lock (_lock)
         {
-            foreach (var item in FastFlagPresets.PresetFlags.Where(x => MatchesPresetPrefix(x.Key, prefix)))
+            var matching = FastFlagPresetCatalog.PresetFlags
+                .Where(x => MatchesPresetPrefix(x.Key, prefix))
+                .ToList();
+
+            string? targetGroup = FastFlagPresetCatalog.TryGetEntry(fullTarget, out var targetEntry)
+                ? targetEntry?.MutualExclusionGroup
+                : null;
+
+            bool hasAnyGroupedMatch = targetEntry is null && matching.Any(x =>
+                FastFlagPresetCatalog.TryGetEntry(x.Key, out var entry) &&
+                !string.IsNullOrWhiteSpace(entry?.MutualExclusionGroup));
+
+            foreach (var item in matching)
             {
                 if (MatchesPresetPrefix(item.Key, fullTarget))
                 {
                     if (value == null) RemoveFlagUnlocked(item.Value);
                     else SetFlagUnlocked(item.Value, value);
                 }
-                else
+                else if (targetGroup is not null)
                 {
-                    RemoveFlagUnlocked(item.Value);
+                    if (FastFlagPresetCatalog.TryGetEntry(item.Key, out var siblingEntry) &&
+                        string.Equals(siblingEntry?.MutualExclusionGroup, targetGroup, StringComparison.OrdinalIgnoreCase))
+                    {
+                        RemoveFlagUnlocked(item.Value);
+                    }
+                }
+                else if (targetEntry is null)
+                {
+                    if (!hasAnyGroupedMatch ||
+                        (FastFlagPresetCatalog.TryGetEntry(item.Key, out var siblingEntry) &&
+                         !string.IsNullOrWhiteSpace(siblingEntry?.MutualExclusionGroup)))
+                    {
+                        RemoveFlagUnlocked(item.Value);
+                    }
                 }
             }
         }
@@ -427,7 +610,8 @@ public sealed class FastFlagManager : IFastFlagManager
 
     public string? GetPreset(string name)
     {
-        if (!FastFlagPresets.PresetFlags.TryGetValue(name, out string? flagName))
+        if (string.IsNullOrWhiteSpace(name) ||
+            !FastFlagPresetCatalog.PresetFlags.TryGetValue(name, out string? flagName))
         {
             return null;
         }

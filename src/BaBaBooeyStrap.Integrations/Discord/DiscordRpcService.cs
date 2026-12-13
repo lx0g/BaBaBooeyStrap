@@ -1,10 +1,17 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO.Pipes;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
 using BaBaBooeyStrap.Core.Logging;
+using BaBaBooeyStrap.Core.Networking;
 
 namespace BaBaBooeyStrap.Integrations.Discord;
 
-public sealed class DiscordRpcService : IDiscordRpcService
+public sealed class DiscordRpcService : IDiscordRpcService, IAsyncDisposable
 {
     public const int MaxFrameLength = DiscordIpcProtocol.MaxFrameLength;
     public const uint OpcodeHandshake = DiscordIpcProtocol.OpcodeHandshake;
@@ -14,9 +21,17 @@ public sealed class DiscordRpcService : IDiscordRpcService
     public const uint OpcodePong = DiscordIpcProtocol.OpcodePong;
 
     private const int MaxObservedReconnectDelays = 100;
+    private const int MaxMetadataJsonBytes = 512 * 1024;
+    private static readonly TimeSpan PositiveMetadataCacheTtl = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan NegativeMetadataCacheTtl = TimeSpan.FromMinutes(1);
+
+    private readonly record struct MetadataCacheEntry(RobloxPlaceMetadata? Value, DateTime ExpiresUtc);
 
     private readonly DiscordRpcOptions _options;
     private readonly ILogger _logger;
+    private readonly IAppHttpClientFactory? _httpClientFactory;
+    private HttpClient? _httpClient;
+    private readonly ConcurrentDictionary<long, MetadataCacheEntry> _metadataCache = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _connectLock = new(1, 1);
     private readonly object _stateLock = new();
@@ -67,6 +82,18 @@ public sealed class DiscordRpcService : IDiscordRpcService
         _logger = logger ?? Logger.Current;
     }
 
+    public DiscordRpcService(DiscordRpcOptions? options, IAppHttpClientFactory httpClientFactory, ILogger? logger = null)
+        : this(options, logger)
+    {
+        _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
+    }
+
+    public DiscordRpcService(DiscordRpcOptions? options, HttpClient httpClient, ILogger? logger = null)
+        : this(options, logger)
+    {
+        _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+    }
+
     public async Task<bool> ConnectAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -112,10 +139,16 @@ public sealed class DiscordRpcService : IDiscordRpcService
 
                     await candidate.ConnectAsync(connectCts.Token).ConfigureAwait(false);
 
-                    string handshakeJson = DiscordIpcProtocol.BuildHandshakeJson(_options.ClientId);
-                    await DiscordIpcProtocol.WriteFrameAsync(candidate, OpcodeHandshake, handshakeJson, connectCts.Token).ConfigureAwait(false);
+                    TimeSpan handshakeTimeout = _options.DirectPipeConnectTimeout > timeoutPerPipe
+                        ? _options.DirectPipeConnectTimeout
+                        : timeoutPerPipe;
+                    using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    handshakeCts.CancelAfter(handshakeTimeout);
 
-                    var (respOpcode, respJson) = await DiscordIpcProtocol.ReadFrameAsync(candidate, connectCts.Token).ConfigureAwait(false);
+                    string handshakeJson = DiscordIpcProtocol.BuildHandshakeJson(_options.EffectiveClientId);
+                    await DiscordIpcProtocol.WriteFrameAsync(candidate, OpcodeHandshake, handshakeJson, handshakeCts.Token).ConfigureAwait(false);
+
+                    var (respOpcode, respJson) = await DiscordIpcProtocol.ReadFrameAsync(candidate, handshakeCts.Token).ConfigureAwait(false);
                     if (respOpcode == OpcodeFrame && DiscordIpcProtocol.IsReadyDispatch(respJson))
                     {
                         if (ActivatePipe(candidate))
@@ -311,7 +344,9 @@ public sealed class DiscordRpcService : IDiscordRpcService
         await SendFrameSafeAsync(OpcodePing, "{}", ct).ConfigureAwait(false);
     }
 
-    public void Disconnect()
+    public void Disconnect() => _ = DisconnectAsync();
+
+    public async Task DisconnectAsync()
     {
         CancellationTokenSource? reconnectCts;
         CancellationTokenSource? deferredFlushCts;
@@ -343,12 +378,12 @@ public sealed class DiscordRpcService : IDiscordRpcService
             try
             {
                 string closeJson = DiscordIpcProtocol.BuildCloseJson();
-                if (_writeLock.Wait(200))
+                if (await _writeLock.WaitAsync(TimeSpan.FromMilliseconds(200)).ConfigureAwait(false))
                 {
                     try
                     {
                         using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
-                        DiscordIpcProtocol.WriteFrameAsync(pipeToClose, OpcodeClose, closeJson, closeCts.Token).GetAwaiter().GetResult();
+                        await DiscordIpcProtocol.WriteFrameAsync(pipeToClose, OpcodeClose, closeJson, closeCts.Token).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -367,6 +402,227 @@ public sealed class DiscordRpcService : IDiscordRpcService
         {
             RaiseConnectionStateChanged(false);
         }
+    }
+
+    public async Task<RobloxPlaceMetadata?> ResolveGameMetadataAsync(long placeId, CancellationToken ct = default)
+    {
+        if (placeId <= 0 || IsDisposed)
+        {
+            return null;
+        }
+
+        DateTime now = DateTime.UtcNow;
+        if (_metadataCache.TryGetValue(placeId, out var cached) && cached.ExpiresUtc > now)
+        {
+            return cached.Value;
+        }
+
+        RobloxPlaceMetadata? resolved = null;
+        try
+        {
+            HttpClient client = GetApiHttpClient();
+            long? universeId = null;
+
+            using (var uniReq = CreateAnonymousGetRequest($"https://apis.roblox.com/universes/v1/places/{placeId}/universe"))
+            using (var uniRes = await client.SendAsync(uniReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+            {
+                if (uniRes.IsSuccessStatusCode)
+                {
+                    string? uniJson = await ReadBoundedStringAsync(uniRes.Content, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(uniJson))
+                    {
+                        using var uniDoc = JsonDocument.Parse(uniJson);
+                        if (uniDoc.RootElement.ValueKind == JsonValueKind.Object &&
+                            uniDoc.RootElement.TryGetProperty("universeId", out var uniProp) &&
+                            uniProp.TryGetInt64(out long parsedUni) &&
+                            parsedUni > 0)
+                        {
+                            universeId = parsedUni;
+                        }
+                    }
+                }
+            }
+
+            if (universeId.HasValue)
+            {
+                string? gameName = null;
+                using (var gameReq = CreateAnonymousGetRequest($"https://games.roblox.com/v1/games?universeIds={universeId.Value}"))
+                using (var gameRes = await client.SendAsync(gameReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                {
+                    if (gameRes.IsSuccessStatusCode)
+                    {
+                        string? gameJson = await ReadBoundedStringAsync(gameRes.Content, ct).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(gameJson))
+                        {
+                            using var gameDoc = JsonDocument.Parse(gameJson);
+                            if (gameDoc.RootElement.ValueKind == JsonValueKind.Object &&
+                                gameDoc.RootElement.TryGetProperty("data", out var dataArr) &&
+                                dataArr.ValueKind == JsonValueKind.Array &&
+                                dataArr.GetArrayLength() > 0 &&
+                                dataArr[0].ValueKind == JsonValueKind.Object &&
+                                dataArr[0].TryGetProperty("name", out var nameProp) &&
+                                nameProp.ValueKind == JsonValueKind.String)
+                            {
+                                string? fetched = nameProp.GetString();
+                                if (!string.IsNullOrWhiteSpace(fetched))
+                                {
+                                    gameName = fetched.Trim();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(gameName))
+                {
+                    string? iconUrl = null;
+                    try
+                    {
+                        using var thumbReq = CreateAnonymousGetRequest(
+                            $"https://thumbnails.roblox.com/v1/games/icons?universeIds={universeId.Value}&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false");
+                        using var thumbRes = await client.SendAsync(thumbReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                        if (thumbRes.IsSuccessStatusCode)
+                        {
+                            string? thumbJson = await ReadBoundedStringAsync(thumbRes.Content, ct).ConfigureAwait(false);
+                            if (!string.IsNullOrWhiteSpace(thumbJson))
+                            {
+                                using var thumbDoc = JsonDocument.Parse(thumbJson);
+                                if (thumbDoc.RootElement.ValueKind == JsonValueKind.Object &&
+                                    thumbDoc.RootElement.TryGetProperty("data", out var thumbArr) &&
+                                    thumbArr.ValueKind == JsonValueKind.Array &&
+                                    thumbArr.GetArrayLength() > 0 &&
+                                    thumbArr[0].ValueKind == JsonValueKind.Object &&
+                                    thumbArr[0].TryGetProperty("imageUrl", out var imgProp) &&
+                                    imgProp.ValueKind == JsonValueKind.String)
+                                {
+                                    string? fetchedUrl = imgProp.GetString();
+                                    if (!string.IsNullOrWhiteSpace(fetchedUrl))
+                                    {
+                                        iconUrl = fetchedUrl.Trim();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Debug("DiscordRpcService", $"Failed to resolve thumbnail for place {placeId} (universe {universeId.Value}): {ex.Message}");
+                    }
+
+                    resolved = new RobloxPlaceMetadata(placeId, universeId.Value, gameName, iconUrl);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug("DiscordRpcService", $"Failed to resolve game metadata for place {placeId}: {ex.Message}");
+        }
+
+        TimeSpan ttl = resolved != null ? PositiveMetadataCacheTtl : NegativeMetadataCacheTtl;
+        _metadataCache[placeId] = new MetadataCacheEntry(resolved, DateTime.UtcNow.Add(ttl));
+        return resolved;
+    }
+
+    public async Task UpdatePresenceForPlaceAsync(
+        long placeId,
+        string? jobId = null,
+        string? serverDetails = null,
+        string? accountName = null,
+        long? startTimestamp = null,
+        string? accessCode = null,
+        string? launchData = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+        RobloxPlaceMetadata? metadata = _options.ResolveGameTitlesViaApi && placeId > 0
+            ? await ResolveGameMetadataAsync(placeId, ct).ConfigureAwait(false)
+            : null;
+
+        string baseDetails = !string.IsNullOrWhiteSpace(metadata?.Name)
+            ? $"Playing {metadata.Name}"
+            : $"Playing Place {placeId}";
+
+        string details = !string.IsNullOrWhiteSpace(accountName)
+            ? $"{baseDetails} ({accountName.Trim()})"
+            : baseDetails;
+
+        string state = !string.IsNullOrWhiteSpace(serverDetails)
+            ? serverDetails.Trim()
+            : "In Game";
+
+        string deepLink = BuildRobloxDeepLink(
+            placeId.ToString(CultureInfo.InvariantCulture),
+            jobId,
+            accessCode,
+            launchData);
+
+        var activity = new DiscordActivity(
+            Details: details,
+            State: state,
+            LargeImageKey: metadata?.IconUrl,
+            LargeImageText: metadata?.Name,
+            SmallImageKey: null,
+            SmallImageText: null,
+            StartTimestamps: startTimestamp ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            JoinSecret: jobId,
+            DeepLinkUrl: deepLink);
+
+        await UpdatePresenceAsync(activity, ct).ConfigureAwait(false);
+    }
+
+    private HttpClient GetApiHttpClient()
+    {
+        if (_httpClient != null) return _httpClient;
+
+        HttpClient resolved = (_httpClientFactory ?? AppHttpClientFactory.Shared).CreateClient(AppHttpClientNames.RobloxApi);
+        Interlocked.CompareExchange(ref _httpClient, resolved, null);
+        return _httpClient;
+    }
+
+    private static HttpRequestMessage CreateAnonymousGetRequest(string url)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.Add("User-Agent", "BaBaBooeyStrap/2.0");
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        return req;
+    }
+
+    private static async Task<string?> ReadBoundedStringAsync(HttpContent content, CancellationToken ct)
+    {
+        if (content.Headers.ContentLength > MaxMetadataJsonBytes)
+        {
+            return null;
+        }
+
+        await using Stream stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[8192];
+        int totalRead = 0;
+
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (read == 0) break;
+
+            totalRead += read;
+            if (totalRead > MaxMetadataJsonBytes)
+            {
+                return null;
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        return ms.Length == 0 ? null : Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
     }
 
     public static string BuildRobloxDeepLink(
@@ -656,11 +912,15 @@ public sealed class DiscordRpcService : IDiscordRpcService
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Disconnect();
 
-        try { _readerTask?.Wait(250); } catch { }
-        try { _reconnectTask?.Wait(250); } catch { }
+        // In-flight operations still release these managed gates during cancellation.
+        // Neither gate uses AvailableWaitHandle, so no kernel handle needs disposal.
+        GC.SuppressFinalize(this);
+    }
 
-        _writeLock.Dispose();
-        _connectLock.Dispose();
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await DisconnectAsync().ConfigureAwait(false);
         GC.SuppressFinalize(this);
     }
 }

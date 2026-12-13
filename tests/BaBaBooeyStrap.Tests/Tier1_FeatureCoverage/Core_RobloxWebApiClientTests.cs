@@ -1,8 +1,12 @@
+using BaBaBooeyStrap.Core.Networking;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Tests.Mocks;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
+[Trait("Tier", "Tier1")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F02")]
 public sealed class Core_RobloxWebApiClientTests
 {
     [Fact]
@@ -47,31 +51,40 @@ public sealed class Core_RobloxWebApiClientTests
         result.LinkCode.Should().Be(expectedLinkCode);
     }
 
+    private sealed class RecordingHttpClientFactory(MockHttpMessageHandler handler) : IAppHttpClientFactory
+    {
+        public List<string> RequestedNames { get; } = [];
+
+        public HttpClient CreateClient(string name = AppHttpClientNames.Default)
+        {
+            RequestedNames.Add(name);
+            return handler.ToHttpClient();
+        }
+    }
+
     [Fact]
-    public async Task F4_RobloxAuthService_FetchChannelVersion_ParsesVersionGuidAndUpload()
+    public async Task F4_RobloxAuthService_WithHttpClientFactory_FetchesAuthenticatedUserAndThumbnail()
     {
         // Arrange
-        const string channel = "zintegration";
-        const string expectedVersionGuid = "version-4ea8e85481e34f46";
-        const string expectedVersion = "0.640.0.12345";
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("users.roblox.com/v1/users/authenticated")
+            .RespondWithJson(new { id = 424242L, name = "BuilderTwo", displayName = "Builder 2.0" });
+        handler.WhenGet("thumbnails.roblox.com/v1/users/avatar-headshot")
+            .RespondWithJson(new { data = new[] { new { targetId = 424242L, imageUrl = "https://tr.rbxcdn.com/mock-headshot.png" } } });
 
-        var handler = new MockHttpMessageHandler()
-            .SetupChannelVersionWorkflow(channel, expectedVersionGuid, expectedVersion);
-        using var client = handler.ToHttpClient();
+        var factory = new RecordingHttpClientFactory(handler);
+        using var service = new RobloxAuthService(factory);
 
         // Act
-        string url = $"https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer/channel/{channel}";
-        using var response = await client.GetAsync(url);
-        response.EnsureSuccessStatusCode();
-
-        string json = await response.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(json);
-        string versionGuid = doc.RootElement.GetProperty("clientVersionUpload").GetString()!;
-        string version = doc.RootElement.GetProperty("version").GetString()!;
+        var user = await service.GetAuthenticatedUserAsync(".ROBLOSECURITY=valid_cookie");
+        string? thumb = await service.GetAvatarThumbnailUrlAsync(user.Id);
 
         // Assert
-        versionGuid.Should().Be(expectedVersionGuid);
-        version.Should().Be(expectedVersion);
+        factory.RequestedNames.Should().ContainSingle().Which.Should().Be(AppHttpClientNames.RobloxApi);
+        user.Id.Should().Be(424242L);
+        user.Name.Should().Be("BuilderTwo");
+        user.DisplayName.Should().Be("Builder 2.0");
+        thumb.Should().Be("https://tr.rbxcdn.com/mock-headshot.png");
     }
 
     [Fact]

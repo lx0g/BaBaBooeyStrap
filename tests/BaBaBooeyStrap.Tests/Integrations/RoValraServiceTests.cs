@@ -1,3 +1,10 @@
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using BaBaBooeyStrap.Core.Networking;
 using BaBaBooeyStrap.Integrations.Matchmaking;
 using BaBaBooeyStrap.Tests.Mocks;
 
@@ -237,5 +244,276 @@ public sealed class RoValraServiceTests
         private readonly int? _result;
         public StubPingProbe(int? result) => _result = result;
         public Task<int?> PingAsync(string ip, int timeoutMs, CancellationToken ct = default) => Task.FromResult(_result);
+    }
+
+    [Fact]
+    public void RoValraService_DefaultAndFactoryConstructors_UseRobloxApiClientWithNoAutoRedirectOrCookies()
+    {
+        using var defaultService = new RoValraService();
+        defaultService.HttpClientForTest.Timeout.Should().Be(TimeSpan.FromSeconds(15));
+
+        using var realFactory = new AppHttpClientFactory();
+        realFactory.RobloxApiHandler.AllowAutoRedirect.Should().BeFalse();
+        realFactory.RobloxApiHandler.UseCookies.Should().BeFalse();
+
+        var spyFactory = new SpyHttpClientFactory(realFactory);
+        using var factoryService = new RoValraService(spyFactory);
+        spyFactory.RequestedClientNames.Should().Equal(AppHttpClientNames.RobloxApi);
+    }
+
+    [Theory]
+    [InlineData("64:ff9b::127.0.0.1")]
+    [InlineData("64:ff9b:1::127.0.0.1")]
+    [InlineData("2002:7f00:0001::")]
+    [InlineData("2001:0000:4136:e378::1")]
+    [InlineData("2001:2::1")]
+    [InlineData("2001:10::1")]
+    [InlineData("2001:20::1")]
+    [InlineData("2001:db8::1")]
+    [InlineData("3fff::1")]
+    [InlineData("::ffff:0:127.0.0.1")]
+    [InlineData("5f00::1")]
+    [InlineData("::8.8.8.8")]
+    [InlineData("fc00::1")]
+    [InlineData("fd00::1")]
+    [InlineData("100::1")]
+    [InlineData("fe80::1%1")]
+    [InlineData("2606:4700:4700::1111%1")]
+    public async Task RoValraService_SpecialUseAndScopedIpv6Addresses_AreRejected(string blockedIp)
+    {
+        RoValraService.IsPublicRoutableIp(blockedIp, out _).Should().BeFalse($"'{blockedIp}' must not be considered publicly routable");
+
+        var handler = new MockHttpMessageHandler();
+        handler.WhenAny("/lat").RespondWithJson(new { US_East = 12 });
+        using var http = handler.ToHttpClient();
+        using var service = new RoValraService(http);
+
+        string bracketedHost = blockedIp.Contains(':')
+            ? $"[{blockedIp.Replace("%", "%25", StringComparison.Ordinal)}]"
+            : blockedIp;
+        var latencies = await service.GetRegionLatenciesAsync($"https://{bracketedHost}/lat");
+        latencies.Should().BeEmpty();
+
+        var location = await service.ResolveServerLocationAsync(blockedIp);
+        location.Should().BeNull();
+
+        var rtt = await service.ProbeEndpointRttAsync(blockedIp);
+        rtt.Should().BeNull();
+
+        handler.RecordedRequests.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("https://user:pass@apis.rovalra.com/lat")]
+    [InlineData("https://apis.rovalra.com@127.0.0.1/lat")]
+    public async Task RoValraService_GetRegionLatenciesAsync_RejectsUserInfoUris(string endpoint)
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenAny("/lat").RespondWithJson(new { US_East = 15 });
+        using var http = handler.ToHttpClient();
+        using var service = new RoValraService(http);
+
+        var result = await service.GetRegionLatenciesAsync(endpoint);
+        result.Should().BeEmpty();
+        handler.RecordedRequests.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("2606:4700:4700::1111")]
+    [InlineData("2001:4860:4860::8888")]
+    public async Task RoValraService_ValidPublicIpv6Addresses_AreAllowed(string publicIpv6)
+    {
+        RoValraService.IsPublicRoutableIp(publicIpv6, out _).Should().BeTrue();
+
+        var handler = new MockHttpMessageHandler();
+        handler.WhenAny("/lat").RespondWithJson(new { US_East = 18 });
+        using var http = handler.ToHttpClient();
+        using var service = new RoValraService(http);
+
+        var result = await service.GetRegionLatenciesAsync($"https://[{publicIpv6}]/lat");
+        result.Should().ContainKey("US_East").WhoseValue.Should().Be(18);
+    }
+
+    [Fact]
+    public async Task RoValraService_DnsRebindingSeam_RejectsHostnamesResolvingToNonPublicIps()
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenAny("/lat").RespondWithJson(new { US_East = 19 });
+        using var http = handler.ToHttpClient();
+
+        using var privateDnsService = new RoValraService(
+            httpClient: http,
+            pingProbe: null,
+            logger: null,
+            clientLatitude: null,
+            clientLongitude: null,
+            tcpRttProbe: null,
+            dnsResolver: (_, _) => Task.FromResult(new[] { IPAddress.Parse("8.8.8.8"), IPAddress.Parse("127.0.0.1") }));
+
+        (await privateDnsService.GetRegionLatenciesAsync("https://rebind.example.test/lat")).Should().BeEmpty();
+        (await privateDnsService.ProbeEndpointRttAsync("rebind.example.test")).Should().BeNull();
+        handler.RecordedRequests.Should().BeEmpty();
+
+        using var nat64DnsService = new RoValraService(
+            httpClient: http,
+            pingProbe: null,
+            logger: null,
+            clientLatitude: null,
+            clientLongitude: null,
+            tcpRttProbe: null,
+            dnsResolver: (_, _) => Task.FromResult(new[] { IPAddress.Parse("64:ff9b::127.0.0.1") }));
+
+        (await nat64DnsService.GetRegionLatenciesAsync("https://nat64.example.test/lat")).Should().BeEmpty();
+        handler.RecordedRequests.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task RoValraService_InProcessHttps302RedirectToLoopback_IsBlockedByRobloxApiHandlerAndPostResponseGuard()
+    {
+        using var cert = CreateSelfSignedLoopbackCertificate();
+        using var targetListener = new TcpListener(IPAddress.Loopback, 0);
+        using var redirectListener = new TcpListener(IPAddress.Loopback, 0);
+        targetListener.Start();
+        redirectListener.Start();
+
+        int targetPort = ((IPEndPoint)targetListener.LocalEndpoint).Port;
+        int redirectPort = ((IPEndPoint)redirectListener.LocalEndpoint).Port;
+        int targetHits = 0;
+
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task targetServerTask = RunSingleHttpsResponseServerAsync(
+            targetListener,
+            cert,
+            () =>
+            {
+                Interlocked.Increment(ref targetHits);
+                return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"INTERNAL\":123}";
+            },
+            serverCts.Token);
+
+        Task redirectServerTask = RunSingleHttpsResponseServerAsync(
+            redirectListener,
+            cert,
+            () => $"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{targetPort}/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            serverCts.Token);
+
+        // 1) Mirror AppHttpClientFactory.RobloxApiHandler (AllowAutoRedirect = false, UseCookies = false)
+        using var noRedirectHandler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            UseProxy = false,
+            ConnectCallback = async (_, ct) =>
+            {
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                await socket.ConnectAsync(IPAddress.Loopback, redirectPort, ct);
+                return new NetworkStream(socket, ownsSocket: true);
+            },
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                RemoteCertificateValidationCallback = (_, _, _, _) => true
+            }
+        };
+        using var noRedirectHttp = new HttpClient(noRedirectHandler);
+        using var noRedirectService = new RoValraService(noRedirectHttp);
+
+        var blockedResult = await noRedirectService.GetRegionLatenciesAsync("https://public.example.test/lat", serverCts.Token);
+        blockedResult.Should().BeEmpty();
+        Volatile.Read(ref targetHits).Should().Be(0, "AllowAutoRedirect=false must never follow 302 to 127.0.0.1");
+
+        // 2) Defense-in-depth: even if an external caller passes a redirecting HttpClient, FetchJsonCappedAsync rejects the redirected final URI
+        Task redirectServerTask2 = RunSingleHttpsResponseServerAsync(
+            redirectListener,
+            cert,
+            () => $"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{targetPort}/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            serverCts.Token);
+
+        using var autoRedirectHandler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = true,
+            UseProxy = false,
+            ConnectCallback = async (ctx, ct) =>
+            {
+                int port = string.Equals(ctx.DnsEndPoint.Host, "public.example.test", StringComparison.OrdinalIgnoreCase)
+                    ? redirectPort
+                    : ctx.DnsEndPoint.Port;
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                await socket.ConnectAsync(IPAddress.Loopback, port, ct);
+                return new NetworkStream(socket, ownsSocket: true);
+            },
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                RemoteCertificateValidationCallback = (_, _, _, _) => true
+            }
+        };
+        using var autoRedirectHttp = new HttpClient(autoRedirectHandler);
+        using var autoRedirectService = new RoValraService(autoRedirectHttp);
+
+        var defenseInDepthResult = await autoRedirectService.GetRegionLatenciesAsync("https://public.example.test/lat", serverCts.Token);
+        defenseInDepthResult.Should().BeEmpty("post-response RequestUri guard must reject redirected loopback responses");
+
+        serverCts.Cancel();
+        await Task.WhenAll(
+            IgnoreCanceledAsync(targetServerTask),
+            IgnoreCanceledAsync(redirectServerTask),
+            IgnoreCanceledAsync(redirectServerTask2));
+    }
+
+    private static async Task IgnoreCanceledAsync(Task task)
+    {
+        try { await task; } catch (OperationCanceledException) { }
+    }
+
+    private static X509Certificate2 CreateSelfSignedLoopbackCertificate()
+    {
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest("CN=public.example.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("public.example.test");
+        san.AddIpAddress(IPAddress.Loopback);
+        req.CertificateExtensions.Add(san.Build());
+        using var ephemeral = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(7));
+        return new X509Certificate2(ephemeral.Export(X509ContentType.Pfx));
+    }
+
+    private static async Task RunSingleHttpsResponseServerAsync(
+        TcpListener listener,
+        X509Certificate2 cert,
+        Func<string> buildResponse,
+        CancellationToken ct)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(ct);
+        await using var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
+        await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        {
+            ServerCertificate = cert,
+            ClientCertificateRequired = false
+        }, ct);
+
+        byte[] buf = new byte[4096];
+        int total = 0;
+        while (total < buf.Length)
+        {
+            int read = await ssl.ReadAsync(buf.AsMemory(total), ct);
+            if (read == 0) break;
+            total += read;
+            if (Encoding.ASCII.GetString(buf, 0, total).Contains("\r\n\r\n", StringComparison.Ordinal))
+            {
+                break;
+            }
+        }
+        byte[] responseBytes = Encoding.ASCII.GetBytes(buildResponse());
+        await ssl.WriteAsync(responseBytes, ct);
+        await ssl.FlushAsync(ct);
+    }
+
+    private sealed class SpyHttpClientFactory(IAppHttpClientFactory inner) : IAppHttpClientFactory
+    {
+        public List<string> RequestedClientNames { get; } = [];
+        public HttpClient CreateClient(string name = AppHttpClientNames.Default)
+        {
+            RequestedClientNames.Add(name);
+            return inner.CreateClient(name);
+        }
     }
 }

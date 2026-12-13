@@ -308,7 +308,10 @@ public sealed class WindowsMultiInstanceControllerTests
         var controllers = new List<WindowsMultiInstanceController>();
         for (int i = 0; i < 4; i++)
         {
-            controllers.Add(new WindowsMultiInstanceController(helper.MutexName, helper.EventName));
+            controllers.Add(new WindowsMultiInstanceController(
+                helper.MutexName,
+                helper.EventName,
+                processEnumerator: static () => Array.Empty<int>()));
         }
 
         try
@@ -320,12 +323,31 @@ public sealed class WindowsMultiInstanceControllerTests
             {
                 while (!cts.IsCancellationRequested)
                 {
-                    var snapshot = controllers.Select(c => c.GetStatus().OwnsMutex).ToArray();
-                    var trueIndices = snapshot.Select((val, idx) => (val, idx)).Where(x => x.val).Select(x => x.idx).ToList();
-                    if (trueIndices.Count > 1)
+                    var snapshot = controllers.Select(c =>
                     {
-                        // Verify non-torn read: confirm that the multiple controllers truly overlap in ownership
-                        bool verifiedOverlap = trueIndices.All(idx => controllers[idx].GetStatus().OwnsMutex);
+                        var threadBefore = c.WorkerThreadForTest;
+                        bool owns = c.GetStatus().OwnsMutex;
+                        var threadAfter = c.WorkerThreadForTest;
+                        bool stableOwner = owns && threadBefore != null && ReferenceEquals(threadBefore, threadAfter);
+                        return (Owns: stableOwner, Thread: threadBefore);
+                    }).ToArray();
+
+                    var trueEntries = snapshot
+                        .Select((entry, idx) => (entry.Owns, entry.Thread, idx))
+                        .Where(x => x.Owns)
+                        .ToList();
+
+                    if (trueEntries.Count > 1)
+                    {
+                        // Verify non-torn read: confirm every controller still owns the mutex on the exact same
+                        // _workerThread instance observed in pass 1 (no ABA handover across Disable/Enable cycles).
+                        bool verifiedOverlap = trueEntries.All(entry =>
+                        {
+                            var ctrl = controllers[entry.idx];
+                            bool stillOwns = ctrl.GetStatus().OwnsMutex;
+                            var currentThread = ctrl.WorkerThreadForTest;
+                            return stillOwns && entry.Thread != null && ReferenceEquals(currentThread, entry.Thread);
+                        });
                         if (verifiedOverlap)
                         {
                             Interlocked.Increment(ref multiOwnerViolations);
@@ -363,5 +385,59 @@ public sealed class WindowsMultiInstanceControllerTests
         using var externalScope = helper.TryAcquire(TimeSpan.FromSeconds(2));
         externalScope.Should().NotBeNull();
         externalScope!.IsHolding.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task EnableAsyncDisableAsyncAndApplyNoHoldAsync_MaintainWorkerThreadInvariantsAndReleaseMutex()
+    {
+        using var helper = new ParameterizedMutexTestHelper("AsyncLifecycle");
+        await using var controller = new WindowsMultiInstanceController(
+            helper.MutexName,
+            helper.EventName,
+            processEnumerator: null,
+            processNames: ["CustomClientA.exe", "CustomClientB", "customclienta"]);
+
+        controller.ProcessNames.Should().Equal("CustomClientA", "CustomClientB");
+
+        var workerThreadField = typeof(WindowsMultiInstanceController)
+            .GetField("_workerThread", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+        var enabled = await controller.EnableAsync();
+        enabled.Enabled.Should().BeTrue();
+        enabled.OwnsMutex.Should().BeTrue();
+        var activeThread = (Thread?)workerThreadField.GetValue(controller);
+        activeThread.Should().NotBeNull();
+        activeThread!.IsAlive.Should().BeTrue();
+
+        var noHoldStatus = await controller.ApplyNoHoldAsync();
+        noHoldStatus.Enabled.Should().BeFalse();
+        noHoldStatus.OwnsMutex.Should().BeFalse();
+        workerThreadField.GetValue(controller).Should().BeNull();
+
+        using var externalScope = helper.TryAcquire(TimeSpan.FromSeconds(1));
+        externalScope.Should().NotBeNull();
+        externalScope!.IsHolding.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RapidEnableAsyncDisableAsyncChurn_CompletesWithoutSpinOrOrphanedWorker()
+    {
+        using var helper = new ParameterizedMutexTestHelper("AsyncChurn");
+        await using var controller = new WindowsMultiInstanceController(helper.MutexName, helper.EventName);
+
+        for (int i = 0; i < 10; i++)
+        {
+            var tEnable = controller.EnableAsync();
+            var tDisable = controller.DisableAsync();
+            await Task.WhenAll(tEnable, tDisable).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        var disabled = await controller.DisableAsync();
+        disabled.Enabled.Should().BeFalse();
+        disabled.OwnsMutex.Should().BeFalse();
+
+        var reEnabled = await controller.EnableAsync();
+        reEnabled.Enabled.Should().BeTrue();
+        reEnabled.OwnsMutex.Should().BeTrue();
     }
 }

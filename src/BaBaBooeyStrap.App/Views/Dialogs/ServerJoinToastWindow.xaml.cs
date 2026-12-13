@@ -35,6 +35,18 @@ public partial class ServerJoinToastWindow : Window
     {
         InitializeComponent();
 
+        var tokens = UiSkinVisualTokens.ResolveCurrent(surfaceAlpha: 242);
+        CardBorder.Background = tokens.SurfaceBrush;
+        CardBorder.BorderBrush = tokens.BorderBrush;
+        CardBorder.BorderThickness = new Thickness(tokens.BorderThickness);
+        CardBorder.CornerRadius = new CornerRadius(tokens.CornerRadius);
+        FlagContainer.Background = tokens.AccentBrush;
+        FlagContainer.BorderBrush = tokens.BorderBrush;
+        FallbackIsoText.Foreground = tokens.InkBrush;
+        TitleText.Foreground = tokens.TextPrimaryBrush;
+        LocationText.Foreground = tokens.TextPrimaryBrush;
+        EndpointText.Foreground = tokens.TextMutedBrush;
+
         _onClick = onClick;
         TitleText.Text = title;
         LocationText.Text = locationText;

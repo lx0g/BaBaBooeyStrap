@@ -5,11 +5,14 @@ using System.Net.Http;
 using BaBaBooeyStrap.App.DependencyInjection;
 using BaBaBooeyStrap.App.Services.Pipeline;
 using BaBaBooeyStrap.Bootstrapper.Deployment.Models;
+using BaBaBooeyStrap.Bootstrapper.Profiles;
+using BaBaBooeyStrap.Bootstrapper.Settings;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Launch;
 using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Networking;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Integrations.Custom;
@@ -42,6 +45,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
     private readonly IMultiInstanceController _multiInstanceController;
     private readonly IProcessSupervisor _processSupervisor;
     private readonly ILaunchGate _launchGate;
+    private readonly LaunchCoordinator _launchCoordinator;
+    private readonly ISessionHistoryStore? _history;
     private readonly IRobloxAuthService _authService;
     private readonly IRoValraService _roValraService;
     private readonly ICustomIntegrationRunner _customIntegrationRunner;
@@ -50,6 +55,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly IReadOnlyList<IBootstrapPipelineStep> _pipelineSteps;
+    private readonly Func<ChannelChangePromptRequest, CancellationToken, Task<ChannelChangeDecision>>? _channelChangePromptAsync;
     private readonly List<WatcherSession> _activeWatchers = new();
     private readonly ConcurrentDictionary<int, ActiveServerSessionInfo> _activeServers = new();
     private readonly ConcurrentDictionary<int, ActivityWatcher> _activeSessionWatchers = new();
@@ -75,7 +81,10 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         IEnumerable<IBootstrapPipelineStep>? pipelineSteps = null,
         HttpClient? httpClient = null,
         ICustomIntegrationRunner? customIntegrationRunner = null,
-        IRunningInstanceTracker? runningInstanceTracker = null)
+        IRunningInstanceTracker? runningInstanceTracker = null,
+        Func<ChannelChangePromptRequest, CancellationToken, Task<ChannelChangeDecision>>? channelChangePromptAsync = null,
+        ISessionHistoryStore? history = null,
+        IAppHttpClientFactory? httpClientFactory = null)
     {
         _paths = paths ?? Paths.Current;
         _settingsManager = settingsManager ?? new JsonManager<Settings>(_paths.SettingsFile);
@@ -84,13 +93,19 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         _multiInstanceController = multiInstanceController ?? new WindowsMultiInstanceController();
         _processSupervisor = processSupervisor ?? new ProcessSupervisor();
         _launchGate = new LaunchGate(_multiInstanceController);
-        _authService = authService ?? new RobloxAuthService();
+        _launchCoordinator = new LaunchCoordinator((request, ct) => ExecuteLaunchRequestAsync(request, null, null, ct));
+        _history = history;
+        var resolvedFactory = httpClientFactory ?? AppHttpClientFactory.Shared;
+        _authService = authService ?? new RobloxAuthService(resolvedFactory);
         _logger = logger ?? Logger.Current;
-        _ownsHttpClient = httpClient == null;
-        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-        _roValraService = roValraService ?? new RoValraService(_httpClient, logger: _logger);
+        _ownsHttpClient = false;
+        _httpClient = httpClient ?? resolvedFactory.CreateClient(AppHttpClientNames.Download);
+        _roValraService = roValraService ?? (httpClient != null
+            ? new RoValraService(_httpClient, new SystemPingProbe(), _logger)
+            : new RoValraService(resolvedFactory, new SystemPingProbe(), _logger));
         _customIntegrationRunner = customIntegrationRunner ?? new CustomIntegrationRunner(_logger);
         _runningInstanceTracker = runningInstanceTracker;
+        _channelChangePromptAsync = channelChangePromptAsync;
         _pipelineSteps = pipelineSteps?.ToList()
             ?? AppServiceConfiguration.CreateDefaultBootstrapPipeline(
                 _paths,
@@ -102,6 +117,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
     }
 
     public IMultiInstanceController MultiInstanceController => _multiInstanceController;
+    public IRoValraService Matchmaking => _roValraService;
+    public ILaunchCoordinator LaunchCoordinator => _launchCoordinator;
     public IProcessSupervisor ProcessSupervisor => _processSupervisor;
     public IRunningInstanceTracker? RunningInstanceTracker => _runningInstanceTracker;
 
@@ -122,7 +139,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         return LaunchWithProgressAsync(settings, progress, statusCallback, skipDeploymentCheck: false, ct);
     }
 
-    public async Task PrepareForBatchLaunchAsync(CancellationToken ct = default)
+    public async Task<(bool Success, string? ErrorMessage)> PrepareForBatchLaunchAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ct.ThrowIfCancellationRequested();
@@ -141,10 +158,15 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         bool lockAcquired = false;
         try
         {
+            using var launchLease = await ExperienceProfileService.BeginLaunchAsync(_paths.Base, linkedCts.Token).ConfigureAwait(false);
             await _prepareLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
             lockAcquired = true;
-            await PrepareDeploymentAndModsCoreAsync(new LaunchSettings(), isStudio: false, progress: null, statusCallback: null, linkedCts.Token)
+            var context = await PrepareDeploymentAndModsCoreAsync(new LaunchSettings(), isStudio: false, progress: null, statusCallback: null, linkedCts.Token,
+                deferMods: _settingsManager.Prop.ExperienceProfiles.Any(p => p.PreferredSoundPack.HasValue || p.EnabledModPackIds != null))
                 .ConfigureAwait(false);
+            return string.IsNullOrWhiteSpace(context.FailureReason)
+                ? (true, null)
+                : (false, context.FailureReason);
         }
         catch (ObjectDisposedException) when (_disposed)
         {
@@ -166,7 +188,39 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         bool skipDeploymentCheck,
         CancellationToken ct = default)
     {
-        return LaunchWithProgressInternalAsync(settings, progress, statusCallback, skipDeploymentCheck, accountUsername: null, ct);
+        return CoordinateLaunchAsync(new(LaunchSettings: settings, SkipDeploymentCheck: skipDeploymentCheck), progress, statusCallback, ct);
+    }
+
+    internal Task<LaunchResult> LaunchPlayerDirectAsync(
+        LaunchSettings settings,
+        IProgress<PackageDownloadProgress>? progress,
+        Action<string>? statusCallback,
+        bool skipDeploymentCheck,
+        CancellationToken ct = default)
+    {
+        return LaunchWithProgressInternalAsync(settings, progress, statusCallback, skipDeploymentCheck, null, ct);
+    }
+
+    private async Task<LaunchResult> CoordinateLaunchAsync(LaunchRequest request, IProgress<PackageDownloadProgress>? progress,
+        Action<string>? statusCallback, CancellationToken ct)
+    {
+        var result = await _launchCoordinator.LaunchAsync(request,
+            (queued, token) => ExecuteLaunchRequestAsync(queued, progress, statusCallback, token), ct).ConfigureAwait(false);
+        return result.LaunchResult!;
+    }
+
+    private async Task<LaunchExecutionResult> ExecuteLaunchRequestAsync(LaunchRequest request,
+        IProgress<PackageDownloadProgress>? progress, Action<string>? statusCallback, CancellationToken ct)
+    {
+        var result = request.Account is { } account
+            ? await LaunchAccountCoreAsync(account, request.Target ?? RobloxLauncher.ParseTargetInput(
+                RobloxLauncher.BuildEffectiveTargetInput(request.RawTargetInput ?? string.Empty, request.JobId)),
+                progress, statusCallback, request.SkipDeploymentCheck, request.SkipBetterMatchmaking, ct,
+                request.ForceDisableMultiInstance).ConfigureAwait(false)
+            : await LaunchWithProgressInternalAsync(request.LaunchSettings ?? new LaunchSettings(), progress,
+                statusCallback, request.SkipDeploymentCheck, null, ct,
+                disableMultiInstanceForLaunch: request.ForceDisableMultiInstance).ConfigureAwait(false);
+        return new(result.Success, result, result.ProcessId, result.ErrorMessage);
     }
 
     private async Task<LaunchResult> LaunchWithProgressInternalAsync(
@@ -178,7 +232,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         CancellationToken ct = default,
         Func<LaunchSettings, CancellationToken, Task<(LaunchSettings? PreparedSettings, LaunchResult? Failure)>>? preSpawnSettingsBuilder = null,
         RobloxAccount? launchedAccount = null,
-        bool disableMultiInstanceForLaunch = false)
+        bool disableMultiInstanceForLaunch = false,
+        long? resolvedPlaceId = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ct.ThrowIfCancellationRequested();
@@ -206,6 +261,11 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
 
         // 2-4. Execute bootstrap pipeline (version check, package deployment, mods/FastFlags, pre-launch cleanup) under _prepareLock
         bool isStudio = settings.RobloxLaunchMode is LaunchMode.Studio or LaunchMode.StudioAuth;
+        var profile = isStudio || settings.TestModeFlag.Active ? null :
+            await ResolveExperienceAsync(appSettings, resolvedPlaceId ?? RobloxLauncher.ParseTargetFromUri(settings.RobloxLaunchArgs).PlaceId, ct)
+                .ConfigureAwait(false);
+        using var profileLaunch = isStudio || settings.TestModeFlag.Active ? null :
+            await ExperienceProfileService.BeginLaunchAsync(_paths.Base, ct).ConfigureAwait(false);
         if (!skipDeploymentCheck)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -229,7 +289,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                 {
                     await _prepareLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
                     lockAcquired = true;
-                    var pipelineResult = await PrepareDeploymentAndModsCoreAsync(settings, isStudio, progress, statusCallback, linkedCts.Token)
+                    var pipelineResult = await PrepareDeploymentAndModsCoreAsync(settings, isStudio, progress, statusCallback, linkedCts.Token, profile)
                         .ConfigureAwait(false);
                     resolvedGuid = pipelineResult.ResolvedVersionGuid;
                     pipelineFailureReason = pipelineResult.FailureReason;
@@ -312,12 +372,23 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                     settings = preparedSettings;
                 }
             }
-            else if (!isStudio && appSettings.EnableBetterMatchmaking && PlaceLauncherUriBuilder.IsValidLaunchUri(settings.RobloxLaunchArgs))
+            else if (!isStudio && PlaceLauncherUriBuilder.IsValidLaunchUri(settings.RobloxLaunchArgs))
             {
                 try
                 {
                     var uriBuilder = PlaceLauncherUriBuilder.Parse(settings.RobloxLaunchArgs);
-                    if (uriBuilder.PlaceId > 0 &&
+                    bool uriChanged = false;
+
+                    string? effectiveLocale = RobloxLocaleResolver.ResolveEffectiveLocale(appSettings);
+                    if (!string.IsNullOrWhiteSpace(effectiveLocale))
+                    {
+                        uriBuilder.RobloxLocale = effectiveLocale;
+                        uriBuilder.GameLocale = effectiveLocale;
+                        uriChanged = true;
+                    }
+
+                    if (appSettings.EnableBetterMatchmaking &&
+                        uriBuilder.PlaceId > 0 &&
                         string.IsNullOrWhiteSpace(uriBuilder.JobId) &&
                         string.IsNullOrWhiteSpace(uriBuilder.AccessCode) &&
                         string.IsNullOrWhiteSpace(uriBuilder.LinkCode) &&
@@ -334,8 +405,13 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                         if (!string.IsNullOrWhiteSpace(serverId))
                         {
                             uriBuilder.JobId = serverId;
-                            settings.RobloxLaunchArgs = uriBuilder.BuildProtocolUri();
+                            uriChanged = true;
                         }
+                    }
+
+                    if (uriChanged)
+                    {
+                        settings.RobloxLaunchArgs = uriBuilder.BuildProtocolUri();
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -344,19 +420,43 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                 }
                 catch (Exception ex)
                 {
-                    _logger.Warn("BootstrapperOrchestrator", $"Better matchmaking lookup failed, continuing with default matchmaking: {ex.Message}");
+                    _logger.Warn("BootstrapperOrchestrator", $"Launch URI enrichment failed, continuing with original args: {ex.Message}");
                 }
             }
 
             // 6. Launch Roblox executable via Core RobloxLauncher
             statusCallback?.Invoke(LocalizationService.Instance.GetString("Str_Bootstrapper_StatusStartingRoblox"));
             var coreLauncher = new RobloxLauncher(_paths, _authService, _robloxStateManager, _logger);
+            string? executable = isStudio || settings.TestModeFlag.Active ? null : coreLauncher.ResolveExecutablePath(false, settings.VersionFlag.Data);
+            var versionDir = Path.GetDirectoryName(executable);
+            if (skipDeploymentCheck && versionDir != null &&
+                appSettings.ExperienceProfiles.Any(p => p.PreferredSoundPack.HasValue || p.EnabledModPackIds != null))
+            {
+                var context = new BootstrapPipelineContext(settings, appSettings, false, progress, statusCallback)
+                {
+                    TargetVersionDirectory = versionDir, ExperienceProfile = profile,
+                    ActiveRobloxPids = _processSupervisor.GetRunningRobloxPids()
+                };
+                await new ModsApplicationStep(_paths, _robloxStateManager, _logger).ExecuteAsync(context, ct).ConfigureAwait(false);
+                if (context.FailureReason != null)
+                    return new LaunchResult(false, settings.RobloxLaunchArgs, RobloxLauncher.ParseTargetFromUri(settings.RobloxLaunchArgs),
+                        DateTimeOffset.UtcNow, null, context.FailureReason);
+            }
+            await using var profileScope = profile != null && versionDir != null
+                ? await new ExperienceProfileService(() => appSettings, Path.Combine(versionDir, "ClientSettings", "ClientAppSettings.json"),
+                    new GlobalSettingsManager(_paths.RobloxGlobalSettings), _paths.Base).ApplyPreLaunchAsync(profile, ct).ConfigureAwait(false)
+                : null;
             result = await coreLauncher.LaunchPlayerAsync(settings, ct).ConfigureAwait(false);
 
             if (result.Success && result.ProcessId.HasValue)
             {
                 int pid = result.ProcessId.Value;
                 _processSupervisor.RegisterProcess(pid);
+                if (appSettings.ExperienceProfiles.Count > 0 && versionDir != null)
+                {
+                    // Roblox reads launch settings asynchronously after Process.Start returns.
+                    await _processSupervisor.WaitForNewClientMainWindowAsync(pid, TimeSpan.FromSeconds(30), ct: ct).ConfigureAwait(false);
+                }
                 _customIntegrationRunner.BindPreLaunchedToPid(preLaunchedAutoClosePids, pid);
                 boundPreLaunchedToPid = true;
 
@@ -377,19 +477,22 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                     _runningInstanceTracker?.RefreshNow();
                 }
 
-                try
+                if (!settings.TestModeFlag.Active)
                 {
-                    string handlerExe = File.Exists(_paths.Application) ? _paths.Application : _paths.Process;
-                    if (!string.IsNullOrWhiteSpace(handlerExe) && File.Exists(handlerExe))
+                    try
                     {
-                        if (!WindowsRegistry.ArePlayerProtocolsRegistered(handlerExe))
+                        string handlerExe = File.Exists(_paths.Application) ? _paths.Application : _paths.Process;
+                        if (!string.IsNullOrWhiteSpace(handlerExe) && File.Exists(handlerExe))
                         {
-                            WindowsRegistry.RegisterPlayer(handlerExe);
+                            if (!WindowsRegistry.ArePlayerProtocolsRegistered(handlerExe))
+                            {
+                                WindowsRegistry.RegisterPlayer(handlerExe);
+                            }
+                            WindowsRegistry.RemoveRobloxStartupEntry();
                         }
-                        WindowsRegistry.RemoveRobloxStartupEntry();
                     }
+                    catch { }
                 }
-                catch { }
 
                 if (!isStudio && appSettings.CustomIntegrations.Count > 0)
                 {
@@ -411,7 +514,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
 
                 if (appSettings.EnableActivityTracking && !isStudio)
                 {
-                    StartWatcherForPid(pid, appSettings, accountUsername, preExistingLogs);
+                    StartWatcherForPid(pid, appSettings, accountUsername, preExistingLogs, launchedAccount?.Id);
                 }
                 else if (!isStudio && appSettings.CustomIntegrations.Any(i => i.AutoClose))
                 {
@@ -439,14 +542,21 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         bool isStudio,
         IProgress<PackageDownloadProgress>? progress,
         Action<string>? statusCallback,
-        CancellationToken ct)
+        CancellationToken ct,
+        ExperienceProfile? profile = null,
+        bool deferMods = false)
     {
         var context = new BootstrapPipelineContext(
             settings,
             _settingsManager.Prop,
             isStudio,
             progress,
-            statusCallback);
+            statusCallback,
+            _channelChangePromptAsync)
+        {
+            ExperienceProfile = profile, DeferModsUntilLaunch = deferMods,
+            ActiveRobloxPids = _processSupervisor.GetRunningRobloxPids()
+        };
 
         foreach (var step in _pipelineSteps)
         {
@@ -459,6 +569,19 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         }
 
         return context;
+    }
+
+    private async Task<ExperienceProfile?> ResolveExperienceAsync(Settings settings, long? placeId, CancellationToken ct)
+    {
+        if (settings.ExperienceProfiles.Count == 0) return null;
+        long? universeId = null;
+        if (placeId > 0 && !settings.ExperienceProfiles.Any(p => p.PlaceId == placeId) &&
+            settings.ExperienceProfiles.Any(p => p.UniverseId > 0))
+        {
+            try { universeId = (await _authService.GetGameInfoByPlaceIdAsync(placeId.Value, ct).ConfigureAwait(false))?.UniverseId; }
+            catch (HttpRequestException ex) { _logger.Warn("Profiles", ex.Message); }
+        }
+        return ExperienceProfileService.ResolveForPlace(settings, placeId ?? 0, universeId);
     }
 
     public async Task<IReadOnlyList<string?>> AllocateBatchMatchmakingServersAsync(
@@ -523,7 +646,25 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         return LaunchAccountAsync(account, target, progress, statusCallback, skipDeploymentCheck, skipBetterMatchmaking: false, ct);
     }
 
-    public async Task<LaunchResult> LaunchAccountAsync(
+    public Task<LaunchResult> LaunchAccountAsync(
+        RobloxAccount account, LaunchTarget target, IProgress<PackageDownloadProgress>? progress, Action<string>? statusCallback,
+        bool skipDeploymentCheck, bool skipBetterMatchmaking, CancellationToken ct = default, bool disableMultiInstanceForLaunch = false)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        ArgumentNullException.ThrowIfNull(target);
+        return CoordinateLaunchAsync(new(Account: account, Target: target, SkipDeploymentCheck: skipDeploymentCheck,
+            SkipBetterMatchmaking: skipBetterMatchmaking, ForceDisableMultiInstance: disableMultiInstanceForLaunch),
+            progress, statusCallback, ct);
+    }
+
+    internal Task<LaunchResult> LaunchAccountDirectAsync(
+        RobloxAccount account, LaunchTarget target, IProgress<PackageDownloadProgress>? progress, Action<string>? statusCallback,
+        bool skipDeploymentCheck, bool skipBetterMatchmaking, CancellationToken ct = default, bool disableMultiInstanceForLaunch = false)
+    {
+        return LaunchAccountCoreAsync(account, target, progress, statusCallback, skipDeploymentCheck, skipBetterMatchmaking, ct, disableMultiInstanceForLaunch);
+    }
+
+    private async Task<LaunchResult> LaunchAccountCoreAsync(
         RobloxAccount account,
         LaunchTarget target,
         IProgress<PackageDownloadProgress>? progress,
@@ -662,6 +803,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                     return (null, new LaunchResult(false, string.Empty, resolution.Target, DateTimeOffset.UtcNow, null, ex.Message));
                 }
 
+                string? effectiveLocale = RobloxLocaleResolver.ResolveEffectiveLocale(appSettings);
                 var builder = new PlaceLauncherUriBuilder
                 {
                     PlaceId = resolution.PlaceId,
@@ -669,6 +811,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                     LinkCode = resolution.LinkCode,
                     UserId = resolution.FollowUserId,
                     AuthTicket = authTicket,
+                    RobloxLocale = effectiveLocale ?? "en_us",
+                    GameLocale = effectiveLocale ?? "en_us",
                     Channel = effectiveChannel,
                     LaunchTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
                 };
@@ -678,7 +822,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                 return (preparedSettings, null);
             },
             launchedAccount: account,
-            disableMultiInstanceForLaunch: disableMultiInstanceForLaunch).ConfigureAwait(false);
+            disableMultiInstanceForLaunch: disableMultiInstanceForLaunch,
+            resolvedPlaceId: resolution.PlaceId).ConfigureAwait(false);
 
         if (result.Success)
         {
@@ -692,7 +837,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         int pid,
         Settings appSettings,
         string? accountUsername = null,
-        IReadOnlySet<string>? preExistingLogs = null)
+        IReadOnlySet<string>? preExistingLogs = null,
+        Guid? accountId = null)
     {
         ActivityWatcher? activityWatcher = null;
         IDiscordRpcService? discordRpc = null;
@@ -704,12 +850,16 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
             var data = new WatcherData
             {
                 ProcessId = pid,
+                AccountId = accountId,
+                AccountUsername = accountUsername,
                 LogFile = _paths.RobloxLogs
             };
 
             activityWatcher = new ActivityWatcher(_logger, new ActivityWatcherOptions
             {
                 LockToFirstSelectedLogFile = true,
+                ProcessId = pid,
+                ProcessStartedUtc = new ProcessLifecycleMonitor().TryGetProcessStartTimeUtc(pid, out var startUtc) ? startUtc : null,
                 ExcludedLogFilePredicate = path =>
                 {
                     if (preExistingLogs != null && preExistingLogs.Contains(path))
@@ -735,6 +885,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
             discordRpc = appSettings.UseDiscordRichPresence
                 ? new DiscordRpcService(new DiscordRpcOptions
                 {
+                    ClientId = appSettings.DiscordClientId,
                     HideButtons = appSettings.HideRPCButtons,
                     StatusDisplayType = appSettings.RichPresenceStatusDisplayType
                 }, _logger)
@@ -765,7 +916,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                 effectiveTitleTemplate = appSettings.MultiInstanceWindowTitleTemplate;
             }
 
-            windowManip = appSettings.EnableWindowManipulation
+            windowManip = appSettings.EnableWindowManipulation || appSettings.Companion.AutoBorderlessOnLaunch
                 ? new WindowManipulationService(
                     new Win32WindowInterop(),
                     new WindowManipulationOptions
@@ -774,7 +925,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                         CustomTitleTemplate = effectiveTitleTemplate,
                         TitlePlaceholders = titlePlaceholders,
                         CustomIconPath = appSettings.RobloxIcon == RobloxIcon.IconCustom ? appSettings.RobloxIconCustomLocation : null,
-                        BorderlessFullscreen = appSettings.FakeBorderlessFullscreen
+                        BorderlessFullscreen = appSettings.FakeBorderlessFullscreen || appSettings.Companion.AutoBorderlessOnLaunch
                     },
                     _logger)
                 : null;
@@ -832,7 +983,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
 
             windowManip?.StartHook();
 
-            session = new WatcherSession(data, activityWatcher, new ProcessLifecycleMonitor(), discordRpc, windowManip, _logger, ownsIntegrations: true);
+            session = new WatcherSession(data, activityWatcher, new ProcessLifecycleMonitor(), discordRpc, windowManip,
+                _logger, ownsIntegrations: true, historyStore: _history, authService: _authService, matchmaking: _roValraService);
             lock (_watcherLock)
             {
                 _activeWatchers.Add(session);
@@ -962,6 +1114,12 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                     await discordRpc.ConnectAsync().ConfigureAwait(false);
 
                 string details = $"Playing Place {joinArgs.PlaceId}";
+                if (long.TryParse(joinArgs.PlaceId, out var placeId))
+                {
+                    var game = await _authService.GetGameInfoByPlaceIdAsync(placeId, _shutdownCts.Token).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(game?.Name)) details = $"Playing {game.Name}";
+                    if (!_activeServers.TryGetValue(pid, out var active) || active != finalSession) return;
+                }
                 if (appSettings.ShowAccountOnRichPresence && !string.IsNullOrWhiteSpace(accountUsername))
                 {
                     details = $"{details} ({accountUsername})";

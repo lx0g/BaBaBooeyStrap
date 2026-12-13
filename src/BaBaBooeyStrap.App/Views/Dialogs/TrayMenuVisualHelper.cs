@@ -4,6 +4,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.Core.Interop;
 using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
@@ -20,6 +21,8 @@ namespace BaBaBooeyStrap.App.Views.Dialogs;
 internal sealed class TrayMenuPalette
 {
     public bool IsLight { get; }
+    public double CornerRadius { get; }
+    public double BorderThickness { get; }
     public Brush CardBackground { get; }
     public Brush CardBorder { get; }
     public Brush HeaderBackground { get; }
@@ -39,68 +42,40 @@ internal sealed class TrayMenuPalette
     public Brush AccentBrush { get; }
     public Brush FlagBorderBrush { get; }
 
-    private TrayMenuPalette(bool isLight)
+    private TrayMenuPalette(UiSkinPaletteTokens tokens)
     {
-        IsLight = isLight;
-        if (isLight)
-        {
-            CardBackground = Freeze(Color.FromArgb(0xF8, 0xFA, 0xFA, 0xFC));
-            CardBorder = Freeze(Color.FromArgb(0x24, 0x00, 0x00, 0x00));
-            HeaderBackground = Freeze(Color.FromArgb(0x0D, 0x0F, 0x17, 0x2A));
-            SeparatorBrush = Freeze(Color.FromArgb(0x18, 0x00, 0x00, 0x00));
-            TextPrimary = Freeze(Color.FromRgb(0x18, 0x18, 0x1B));
-            TextSecondary = Freeze(Color.FromRgb(0x52, 0x52, 0x5B));
-            TextDisabled = Freeze(Color.FromArgb(0x70, 0x52, 0x52, 0x5B));
-            RowHoverBackground = Freeze(Color.FromArgb(0x12, 0x00, 0x00, 0x00));
-            RowHoverBorder = Freeze(Color.FromArgb(0x1E, 0x00, 0x00, 0x00));
-            RowCheckedBackground = Freeze(Color.FromArgb(0x1C, 0x25, 0x63, 0xEB));
-            RowCheckedBorder = Freeze(Color.FromArgb(0x55, 0x25, 0x63, 0xEB));
-            DangerForeground = Freeze(Color.FromRgb(0xDC, 0x26, 0x26));
-            DangerHoverBackground = Freeze(Color.FromArgb(0x1C, 0xEF, 0x44, 0x44));
-            DangerHoverBorder = Freeze(Color.FromArgb(0x45, 0xEF, 0x44, 0x44));
-            BadgeBackground = Freeze(Color.FromArgb(0x14, 0x00, 0x00, 0x00));
-            VersionPillBackground = Freeze(Color.FromArgb(0x14, 0x25, 0x63, 0xEB));
-            AccentBrush = Freeze(Color.FromRgb(0x25, 0x63, 0xEB));
-            FlagBorderBrush = Freeze(Color.FromArgb(0x2A, 0x00, 0x00, 0x00));
-        }
-        else
-        {
-            CardBackground = Freeze(Color.FromArgb(0xF5, 0x1A, 0x1D, 0x24));
-            CardBorder = Freeze(Color.FromArgb(0x36, 0xFF, 0xFF, 0xFF));
-            HeaderBackground = Freeze(Color.FromArgb(0x10, 0xFF, 0xFF, 0xFF));
-            SeparatorBrush = Freeze(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
-            TextPrimary = Freeze(Color.FromRgb(0xF8, 0xFA, 0xFC));
-            TextSecondary = Freeze(Color.FromArgb(0xAA, 0xFF, 0xFF, 0xFF));
-            TextDisabled = Freeze(Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF));
-            RowHoverBackground = Freeze(Color.FromArgb(0x1E, 0xFF, 0xFF, 0xFF));
-            RowHoverBorder = Freeze(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF));
-            RowCheckedBackground = Freeze(Color.FromArgb(0x2E, 0x3B, 0x82, 0xF6));
-            RowCheckedBorder = Freeze(Color.FromArgb(0x70, 0x60, 0xA5, 0xFA));
-            DangerForeground = Freeze(Color.FromRgb(0xFC, 0xA5, 0xA5));
-            DangerHoverBackground = Freeze(Color.FromArgb(0x28, 0xEF, 0x44, 0x44));
-            DangerHoverBorder = Freeze(Color.FromArgb(0x55, 0xF8, 0x71, 0x71));
-            BadgeBackground = Freeze(Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF));
-            VersionPillBackground = Freeze(Color.FromArgb(0x24, 0x60, 0xA5, 0xFA));
-            AccentBrush = Freeze(Color.FromRgb(0x60, 0xA5, 0xFA));
-            FlagBorderBrush = Freeze(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF));
-        }
+        IsLight = tokens.IsLight;
+        CornerRadius = tokens.CornerRadius;
+        BorderThickness = tokens.BorderThickness;
+
+        CardBackground = tokens.SurfaceBrush;
+        CardBorder = tokens.BorderBrush;
+        HeaderBackground = UiSkinVisualTokens.FreezeAlpha(tokens.ElevatedColor, 215);
+        SeparatorBrush = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, IsLight ? (byte)24 : (byte)31);
+        TextPrimary = tokens.TextPrimaryBrush;
+        TextSecondary = tokens.TextMutedBrush;
+        TextDisabled = UiSkinVisualTokens.FreezeAlpha(tokens.TextMutedColor, IsLight ? (byte)112 : (byte)102);
+        RowHoverBackground = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, IsLight ? (byte)18 : (byte)28);
+        RowHoverBorder = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, IsLight ? (byte)32 : (byte)48);
+        RowCheckedBackground = UiSkinVisualTokens.FreezeAlpha(tokens.AccentColor, IsLight ? (byte)28 : (byte)44);
+        RowCheckedBorder = UiSkinVisualTokens.FreezeAlpha(tokens.AccentColor, IsLight ? (byte)95 : (byte)120);
+        DangerForeground = IsLight ? Freeze(Color.FromRgb(0xDC, 0x26, 0x26)) : Freeze(Color.FromRgb(0xFC, 0xA5, 0xA5));
+        DangerHoverBackground = Freeze(Color.FromArgb(IsLight ? (byte)0x1C : (byte)0x28, 0xEF, 0x44, 0x44));
+        DangerHoverBorder = Freeze(Color.FromArgb(IsLight ? (byte)0x45 : (byte)0x55, 0xEF, 0x44, 0x44));
+        BadgeBackground = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, IsLight ? (byte)20 : (byte)30);
+        VersionPillBackground = UiSkinVisualTokens.FreezeAlpha(tokens.AccentColor, IsLight ? (byte)22 : (byte)38);
+        AccentBrush = tokens.AccentBrush;
+        FlagBorderBrush = tokens.BorderBrush;
     }
 
-    private static readonly TrayMenuPalette LightInstance = new(isLight: true);
-    private static readonly TrayMenuPalette DarkInstance = new(isLight: false);
     private static readonly Brush ActiveStatusBrush = Freeze(Color.FromRgb(0x10, 0xB9, 0x81));
     private static readonly Brush BlockedStatusBrush = Freeze(Color.FromRgb(0xF5, 0x9E, 0x0B));
     private static readonly Brush DefaultStatusBrush = Freeze(Color.FromRgb(0x71, 0x71, 0x7A));
 
     public static TrayMenuPalette CreateCurrent()
     {
-        bool isLight = false;
-        try
-        {
-            isLight = ApplicationThemeManager.GetAppTheme() == ApplicationTheme.Light;
-        }
-        catch { }
-        return isLight ? LightInstance : DarkInstance;
+        var tokens = UiSkinVisualTokens.ResolveCurrent(surfaceAlpha: 245);
+        return new TrayMenuPalette(tokens);
     }
 
     public static Brush GetStatusColor(TrayMultiInstanceState state) => state switch
@@ -623,6 +598,8 @@ internal sealed class TrayMenuBranchController : IDisposable
     {
         cardBorder.Background = palette.CardBackground;
         cardBorder.BorderBrush = palette.CardBorder;
+        cardBorder.BorderThickness = new Thickness(palette.BorderThickness);
+        cardBorder.CornerRadius = new CornerRadius(palette.CornerRadius);
     }
 
     public void Dispose()

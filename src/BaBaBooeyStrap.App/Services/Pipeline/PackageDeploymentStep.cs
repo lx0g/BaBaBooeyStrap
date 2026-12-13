@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net.Http;
 using BaBaBooeyStrap.Bootstrapper.Deployment;
+using BaBaBooeyStrap.Bootstrapper.Deployment.Abstractions;
 using BaBaBooeyStrap.Bootstrapper.Deployment.Models;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Logging;
@@ -18,6 +19,9 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
     private readonly IJsonManager<RobloxState> _robloxStateManager;
     private readonly HttpClient _httpClient;
     private readonly ILogger _logger;
+    private readonly IDeploymentManifestParser _manifestParser;
+    private readonly IPackageDownloader _packageDownloader;
+    private readonly IPackageExtractor _packageExtractor;
 
     public string StepName => "PackageDeployment";
 
@@ -26,13 +30,19 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
         IJsonManager<State> stateManager,
         IJsonManager<RobloxState> robloxStateManager,
         HttpClient httpClient,
-        ILogger logger)
+        ILogger logger,
+        IDeploymentManifestParser? manifestParser = null,
+        IPackageDownloader? packageDownloader = null,
+        IPackageExtractor? packageExtractor = null)
     {
         _paths = paths ?? throw new ArgumentNullException(nameof(paths));
         _stateManager = stateManager ?? throw new ArgumentNullException(nameof(stateManager));
         _robloxStateManager = robloxStateManager ?? throw new ArgumentNullException(nameof(robloxStateManager));
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _manifestParser = manifestParser ?? new DeploymentManifestParser();
+        _packageDownloader = packageDownloader ?? new PackageDownloader();
+        _packageExtractor = packageExtractor ?? new PackageExtractor();
     }
 
     public async Task ExecuteAsync(BootstrapPipelineContext context, CancellationToken ct = default)
@@ -57,7 +67,7 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
 
         context.TargetVersionDirectory = versionDir;
 
-        if (!string.IsNullOrWhiteSpace(versionDir) && Directory.Exists(versionDir))
+        if (!context.IsTestMode && !string.IsNullOrWhiteSpace(versionDir) && Directory.Exists(versionDir))
         {
             string versionKey = Path.GetFileName(Path.TrimEndingDirectorySeparator(versionDir));
             var appState = context.IsStudio ? _robloxStateManager.Prop.Studio : _robloxStateManager.Prop.Player;
@@ -89,21 +99,22 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
     {
         string targetGuid = PathProvider.ValidateVersionGuid(context.ResolvedVersionGuid!);
         string cdnBaseUrl = context.CdnBaseUrl!;
+        IReadOnlyList<string> cdnMirrors = context.CdnMirrors is { Count: > 0 }
+            ? context.CdnMirrors
+            : [cdnBaseUrl];
+
         string exeName = context.IsStudio ? "RobloxStudioBeta.exe" : "RobloxPlayerBeta.exe";
         string targetVersionDir = _paths.GetVersionDirectory(targetGuid);
         string versionDownloadsDir = Path.Combine(_paths.Downloads, targetGuid);
-        bool targetWasEmpty = !Directory.Exists(targetVersionDir) || !Directory.EnumerateFileSystemEntries(targetVersionDir).Any();
-        string extractionDir = targetWasEmpty
-            ? $"{targetVersionDir}.staging_{Guid.NewGuid():N}"
-            : targetVersionDir;
-        string targetExe = Path.Combine(extractionDir, exeName);
+        string stagingDir = $"{targetVersionDir}.staging_{Guid.NewGuid():N}";
+        string targetExe = Path.Combine(stagingDir, exeName);
+        string? backupDir = null;
 
         try
         {
             context.ReportStatus(LocalizationService.Instance.Format("Str_Bootstrapper_StatusDownloadingManifestFormat", targetGuid));
-            var manifestParser = new DeploymentManifestParser();
-            var packages = await manifestParser.FetchAndParseAsync(
-                cdnBaseUrl,
+            var packages = await _manifestParser.FetchAndParseWithFallbackAsync(
+                cdnMirrors,
                 targetGuid,
                 _httpClient,
                 context.Channel,
@@ -118,7 +129,6 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
             }
 
             context.ReportStatus(LocalizationService.Instance.Format("Str_Bootstrapper_StatusDownloadingCountFormat", packages.Count));
-            var downloader = new PackageDownloader();
             IProgress<PackageDownloadProgress>? downloadProgress = context.Progress == null
                 ? null
                 : new ProgressAdapter(p =>
@@ -128,9 +138,9 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
                         IsExtracting = false
                     }));
 
-            var downloadedPaths = await downloader.DownloadPackagesAsync(
+            var downloadedPaths = await _packageDownloader.DownloadPackagesWithFallbackAsync(
                 _httpClient,
-                cdnBaseUrl,
+                cdnMirrors,
                 targetGuid,
                 packages,
                 versionDownloadsDir,
@@ -140,8 +150,7 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
                 ct).ConfigureAwait(false);
 
             context.ReportStatus(LocalizationService.Instance.GetString("Str_Bootstrapper_StatusExtracting"));
-            var extractor = new PackageExtractor();
-            Directory.CreateDirectory(extractionDir);
+            Directory.CreateDirectory(stagingDir);
 
             var extractWork = new List<(string PkgPath, string PkgName, string RelSubdir)>();
             for (int i = 0; i < packages.Count && i < downloadedPaths.Count; i++)
@@ -172,7 +181,7 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
                 int extractedCount = 0;
                 long totalExtractBytes = packages.Sum(p => p.UncompressedSize > 0 ? p.UncompressedSize : p.CompressedSize);
 
-                // Group by normalized target directory so shared-root packages serialize while disjoint subdirectories run in parallel
+                // Group by normalized target directory so shared-root ("") packages serialize while disjoint subdirectories run in parallel
                 var dirGroups = extractWork
                     .GroupBy(x => x.RelSubdir.Replace('\\', '/').Trim('/'), StringComparer.OrdinalIgnoreCase)
                     .ToList();
@@ -186,7 +195,7 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
                         foreach (var item in group)
                         {
                             ct.ThrowIfCancellationRequested();
-                            await extractor.ExtractPackageAsync(item.PkgPath, extractionDir, item.RelSubdir, null, ct).ConfigureAwait(false);
+                            await _packageExtractor.ExtractPackageAsync(item.PkgPath, stagingDir, item.RelSubdir, null, ct).ConfigureAwait(false);
 
                             int done = Interlocked.Increment(ref extractedCount);
                             double pct = 80.0 + ((double)done / totalExtract * 20.0);
@@ -209,9 +218,9 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
                 await Task.WhenAll(groupTasks).ConfigureAwait(false);
             }
 
-            VersionInstallationValidator.EnsureAppSettingsXml(extractionDir, context.AppSettings.RobloxDomain, _logger);
+            VersionInstallationValidator.EnsureAppSettingsXml(stagingDir, context.AppSettings.RobloxDomain, _logger);
 
-            if (!File.Exists(targetExe) || !VersionInstallationValidator.IsVersionInstallationComplete(extractionDir, context.IsStudio))
+            if (!File.Exists(targetExe) || !VersionInstallationValidator.IsVersionInstallationComplete(stagingDir, context.IsStudio))
             {
                 string incompleteMsg = LocalizationService.Instance.Format("Str_Bootstrapper_ErrorDeploymentIncompleteFormat", targetGuid);
                 _logger.Error("PackageDeploymentStep", incompleteMsg);
@@ -220,14 +229,73 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
                 return;
             }
 
-            if (targetWasEmpty && !string.Equals(extractionDir, targetVersionDir, StringComparison.OrdinalIgnoreCase))
+            if (context.IsTestMode)
             {
-                if (Directory.Exists(targetVersionDir) && !Directory.EnumerateFileSystemEntries(targetVersionDir).Any())
+                _logger.Info("PackageDeploymentStep", $"TestMode dry-run validated deployment for '{targetGuid}' in staging without mutating Versions/ or RobloxState.json.");
+                return;
+            }
+
+            // Atomic directory swap with backup & rollback
+            PruneStaleStagingAndBackupDirs(excludeDir: stagingDir);
+
+            if (Directory.Exists(targetVersionDir))
+            {
+                if (!Directory.EnumerateFileSystemEntries(targetVersionDir).Any())
                 {
                     Directory.Delete(targetVersionDir, recursive: false);
                 }
+                else
+                {
+                    backupDir = $"{targetVersionDir}.backup_{Guid.NewGuid():N}";
+                    try
+                    {
+                        Directory.Move(targetVersionDir, backupDir);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        string lockedMsg = "Target Roblox version directory is locked by a running Roblox instance. Close running Roblox instances before updating or reinstalling this version.";
+                        _logger.Error("PackageDeploymentStep", $"{lockedMsg} ({ex.Message})");
+                        context.FailureException = ex;
+                        context.FailureReason = lockedMsg;
+                        context.ResolvedVersionGuid = context.ExistingVersionGuid;
+                        backupDir = null;
+                        return;
+                    }
+                }
+            }
 
-                Directory.Move(extractionDir, targetVersionDir);
+            try
+            {
+                Directory.Move(stagingDir, targetVersionDir);
+            }
+            catch
+            {
+                if (!string.IsNullOrWhiteSpace(backupDir) &&
+                    Directory.Exists(backupDir) &&
+                    !Directory.Exists(targetVersionDir))
+                {
+                    try
+                    {
+                        Directory.Move(backupDir, targetVersionDir);
+                    }
+                    catch (Exception rollbackEx)
+                    {
+                        _logger.Error("PackageDeploymentStep", $"Failed to roll back backup directory '{backupDir}': {rollbackEx.Message}");
+                    }
+                }
+                throw;
+            }
+
+            if (!string.IsNullOrWhiteSpace(backupDir) && Directory.Exists(backupDir))
+            {
+                try
+                {
+                    Directory.Delete(backupDir, recursive: true);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn("PackageDeploymentStep", $"Unable to delete backup directory '{backupDir}': {ex.Message}");
+                }
             }
 
             var packageHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -279,17 +347,47 @@ public sealed class PackageDeploymentStep : IBootstrapPipelineStep
         }
         finally
         {
-            if (targetWasEmpty &&
-                !string.Equals(extractionDir, targetVersionDir, StringComparison.OrdinalIgnoreCase) &&
-                Directory.Exists(extractionDir))
+            if (Directory.Exists(stagingDir))
             {
                 try
                 {
-                    Directory.Delete(extractionDir, recursive: true);
+                    Directory.Delete(stagingDir, recursive: true);
                 }
                 catch { }
             }
         }
+    }
+
+    private void PruneStaleStagingAndBackupDirs(string? excludeDir = null)
+    {
+        try
+        {
+            if (!Directory.Exists(_paths.Versions))
+            {
+                return;
+            }
+
+            string? fullExclude = string.IsNullOrWhiteSpace(excludeDir)
+                ? null
+                : Path.GetFullPath(excludeDir).TrimEnd(Path.DirectorySeparatorChar);
+
+            foreach (string dir in Directory.GetDirectories(_paths.Versions))
+            {
+                string fullDir = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
+                if (fullExclude != null && string.Equals(fullDir, fullExclude, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string name = Path.GetFileName(dir);
+                if (name.Contains(".staging_", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains(".backup_", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { Directory.Delete(dir, recursive: true); } catch { }
+                }
+            }
+        }
+        catch { }
     }
 
     private bool TryCheckDiskSpace(

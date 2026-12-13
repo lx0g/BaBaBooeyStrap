@@ -1,7 +1,8 @@
 using System.Diagnostics;
 using BaBaBooeyStrap.Core.Interop;
+using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
@@ -222,7 +223,7 @@ public sealed class MultiInstance_MutexEngineTests
     public void F8_WindowProbe_IgnoresHiddenSplashScreenWindows()
     {
         // Arrange: Create a hidden window
-        using var hiddenWindow = new NativeTestWindow("SplashScreen", visible: false);
+        using var hiddenWindow = new E2eNativeTestWindow("SplashScreen", visible: false);
 
         // Act: validator rejecting window returns zero
         nint rejected = ProcessSupervisor.FindMainWindowForProcess(Environment.ProcessId, window => false);

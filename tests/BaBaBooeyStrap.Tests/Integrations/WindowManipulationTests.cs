@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using BaBaBooeyStrap.Core.Interop;
 using BaBaBooeyStrap.Integrations.Window;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Integrations;
 
@@ -121,7 +121,7 @@ public sealed class WindowManipulationTests : IDisposable
     [Fact]
     public void HookLifecycle_MessagePumpThreadAndNativeTestWindow_AreThreadSafeAndIdempotent()
     {
-        using var nativeWin = new NativeTestWindow("HookTestWindow", visible: true);
+        using var nativeWin = new E2eNativeTestWindow("HookTestWindow", visible: true);
         using var realService = new WindowManipulationService(new Win32WindowInterop(), new WindowManipulationOptions
         {
             CustomTitleTemplate = "Custom - {PlaceName}",

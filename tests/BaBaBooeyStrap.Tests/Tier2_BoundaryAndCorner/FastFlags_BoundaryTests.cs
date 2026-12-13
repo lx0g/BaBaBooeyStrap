@@ -1,10 +1,12 @@
+using BaBaBooeyStrap.App.ViewModels;
 using BaBaBooeyStrap.Bootstrapper.FastFlags;
 using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
 
 namespace BaBaBooeyStrap.Tests.Tier2_BoundaryAndCorner;
 
+[Trait("Tier", "Tier2")]
+[Trait("Requirement", "R1")]
 public sealed class FastFlags_BoundaryTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -19,21 +21,38 @@ public sealed class FastFlags_BoundaryTests : IClassFixture<MockRobloxEnvironmen
     // =========================================================================
 
     [Fact]
+    [Trait("Feature", "F07")]
     public void F12_FastFlags_ConflictingFlagTypes_ReplacesOrThrowsConsistentType()
     {
         // Arrange
         string file = Path.Combine(_env.RootPath, "conflict_type_fflags.json");
         var manager = new FastFlagManager(file);
 
-        // Act: Set bool flag, then overwrite with string
+        // Act: Set bool flag, overwrite with string boolean & integer string -> M2 normalizes by prefix
         manager.SetFlag("FFlagDebugDisplayFPS", true);
         manager.SetFlag("FFlagDebugDisplayFPS", "true");
+        manager.SetFlag("DFIntTaskSchedulerTargetFps", "240");
 
-        // Assert: Overwrites consistently
-        manager.Flags["FFlagDebugDisplayFPS"].Should().Be("true");
+        // Assert: Normalized to native bool / long
+        manager.Flags["FFlagDebugDisplayFPS"].Should().Be(true);
+        manager.Flags["DFIntTaskSchedulerTargetFps"].Should().Be(240L);
+
+        // Overwriting with non-boolean text updates consistently without throwing
+        manager.SetFlag("FFlagDebugDisplayFPS", "notabool");
+        manager.Flags["FFlagDebugDisplayFPS"].Should().Be("notabool");
+
+        // Unknown-prefix keys retain runtime type and Changed detects string -> bool drift
+        manager.SetFlag("CustomUntypedFlag", "True");
+        manager.Save();
+        manager.Changed.Should().BeFalse();
+
+        manager.SetFlag("CustomUntypedFlag", true);
+        manager.Flags["CustomUntypedFlag"].Should().Be(true);
+        manager.Changed.Should().BeTrue();
     }
 
     [Fact]
+    [Trait("Feature", "F07")]
     public void F12_FastFlags_HugeStringAndIntegerValues_SerializesWithoutOverflow()
     {
         // Arrange
@@ -57,6 +76,7 @@ public sealed class FastFlags_BoundaryTests : IClassFixture<MockRobloxEnvironmen
     }
 
     [Fact]
+    [Trait("Feature", "F07")]
     public void F12_FastFlags_InvalidJsonInClientAppSettings_BacksUpAndRegenerates()
     {
         // Arrange
@@ -75,6 +95,7 @@ public sealed class FastFlags_BoundaryTests : IClassFixture<MockRobloxEnvironmen
     }
 
     [Fact]
+    [Trait("Feature", "F07")]
     public void F12_FastFlags_EmojiAndUnicodeKeys_HandlesUtf8CharactersSafely()
     {
         // Arrange
@@ -94,6 +115,7 @@ public sealed class FastFlags_BoundaryTests : IClassFixture<MockRobloxEnvironmen
     }
 
     [Fact]
+    [Trait("Feature", "F07")]
     public void F12_FastFlags_DuplicateEntriesInImportJson_ResolvesLastWriteWins()
     {
         // Arrange
@@ -109,6 +131,7 @@ public sealed class FastFlags_BoundaryTests : IClassFixture<MockRobloxEnvironmen
     }
 
     [Fact]
+    [Trait("Feature", "F07")]
     public void F12_FastFlags_NullOrEmptyFlagName_ThrowsArgumentException()
     {
         // Arrange
@@ -124,6 +147,7 @@ public sealed class FastFlags_BoundaryTests : IClassFixture<MockRobloxEnvironmen
     }
 
     [Fact]
+    [Trait("Feature", "F07")]
     public void F12_FastFlags_PresetTogglesWithConflictingRenderers_EnforcesMutualExclusion()
     {
         // Arrange
@@ -142,6 +166,7 @@ public sealed class FastFlags_BoundaryTests : IClassFixture<MockRobloxEnvironmen
     }
 
     [Fact]
+    [Trait("Feature", "F07")]
     public void F12_FastFlags_ZeroByteClientAppSettingsFile_InitializesEmptyDictionary()
     {
         // Arrange

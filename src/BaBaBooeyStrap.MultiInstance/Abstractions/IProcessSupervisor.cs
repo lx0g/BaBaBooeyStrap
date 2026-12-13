@@ -20,10 +20,37 @@ public sealed record ClientWindowWaitResult(
 );
 
 /// <summary>
+/// Options controlling signal-driven client readiness probing.
+/// </summary>
+public sealed record ClientReadinessOptions(
+    TimeSpan? Timeout = null,
+    TimeSpan? PollInterval = null,
+    uint MessageTimeoutMs = 200,
+    bool RequireRobloxWindowClass = true,
+    Func<nint, bool>? WindowValidator = null
+);
+
+/// <summary>
+/// Outcome of probing for a responsive client main window.
+/// </summary>
+public sealed record ClientReadinessResult(
+    bool Ready,
+    nint MainWindowHandle,
+    bool MessagePumpResponsive,
+    TimeSpan Elapsed,
+    bool TimedOut
+);
+
+/// <summary>
 /// Abstraction for tracking Roblox client processes, window readiness probing, and launch throttling.
 /// </summary>
 public interface IProcessSupervisor
 {
+    /// <summary>
+    /// Gets the normalized executable names tracked by this supervisor.
+    /// </summary>
+    IReadOnlyList<string> ProcessNames => ["RobloxPlayerBeta"];
+
     /// <summary>
     /// Gets a snapshot of currently tracked process IDs.
     /// </summary>
@@ -45,12 +72,17 @@ public interface IProcessSupervisor
     void ClearTrackedProcesses();
 
     /// <summary>
-    /// Enumerates currently running RobloxPlayerBeta process IDs, sorted ascending.
+    /// Enumerates currently running client process IDs, sorted ascending.
     /// </summary>
     IReadOnlyList<int> GetRunningRobloxPids();
 
     /// <summary>
-    /// Captures currently running RobloxPlayerBeta process IDs into a set.
+    /// Enumerates currently running client process IDs for the specified executable names (or configured names if null).
+    /// </summary>
+    IReadOnlyList<int> GetRunningClientPids(IEnumerable<string>? processNames = null) => GetRunningRobloxPids();
+
+    /// <summary>
+    /// Captures currently running client process IDs into a set.
     /// </summary>
     IReadOnlySet<int> CaptureRunningClientPids();
 
@@ -76,4 +108,31 @@ public interface IProcessSupervisor
         TimeSpan? timeout = null,
         TimeSpan? pollInterval = null,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Probes for a newly spawned client's visible main window with an optional window validation predicate.
+    /// </summary>
+    Task<ClientWindowWaitResult> WaitForNewClientMainWindowAsync(
+        IReadOnlySet<int> previousPids,
+        TimeSpan? timeout,
+        TimeSpan? pollInterval,
+        Func<nint, bool>? windowValidator,
+        CancellationToken ct = default) =>
+        WaitForNewClientMainWindowAsync(previousPids, timeout, pollInterval, ct);
+
+    /// <summary>
+    /// Probes for a responsive client main window (visible and pumping Win32 messages).
+    /// </summary>
+    async Task<ClientReadinessResult> WaitForClientReadyAsync(
+        int pid,
+        ClientReadinessOptions? options = null,
+        CancellationToken ct = default)
+    {
+        var timeout = options?.Timeout ?? TimeSpan.FromSeconds(45);
+        var start = System.Diagnostics.Stopwatch.GetTimestamp();
+        var hwnd = await WaitForNewClientMainWindowAsync(pid, timeout, options?.WindowValidator, ct).ConfigureAwait(false);
+        var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+        bool ready = hwnd != nint.Zero;
+        return new ClientReadinessResult(ready, hwnd, ready, elapsed, !ready);
+    }
 }

@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Logging;
+using BaBaBooeyStrap.Core.Networking;
 
 namespace BaBaBooeyStrap.App.Services;
 
@@ -36,7 +37,6 @@ public sealed class AppUpdateService : IAppUpdateService
     private const long MaxUpdateFileBytes = 256L * 1024 * 1024;
     private const int MaxChecksumsFileBytes = 128 * 1024;
 
-    private static readonly HttpClient FallbackHttpClient = CreateDefaultHttpClient();
     private static readonly TimeSpan MetadataCheckTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan DownloadReadIdleTimeout = TimeSpan.FromSeconds(30);
 
@@ -56,23 +56,28 @@ public sealed class AppUpdateService : IAppUpdateService
         string? repositoryName = null)
     {
         _paths = paths ?? Paths.Current;
-        _httpClient = httpClient ?? FallbackHttpClient;
+        _httpClient = httpClient ?? AppHttpClientFactory.Shared.CreateClient(AppHttpClientNames.Download);
         _logger = logger ?? Logger.Current;
         _currentVersion = NormalizeVersion(currentVersionOverride ?? ResolveAssemblyVersion());
         _repositoryOwner = string.IsNullOrWhiteSpace(repositoryOwner) ? DefaultRepositoryOwner : repositoryOwner.Trim();
         _repositoryName = string.IsNullOrWhiteSpace(repositoryName) ? DefaultRepositoryName : repositoryName.Trim();
     }
 
-    private static HttpClient CreateDefaultHttpClient()
+    public AppUpdateService(
+        IPaths? paths,
+        IAppHttpClientFactory httpClientFactory,
+        ILogger? logger = null,
+        Version? currentVersionOverride = null,
+        string? repositoryOwner = null,
+        string? repositoryName = null)
+        : this(
+            paths,
+            (httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory))).CreateClient(AppHttpClientNames.Download),
+            logger,
+            currentVersionOverride,
+            repositoryOwner,
+            repositoryName)
     {
-        var handler = new SocketsHttpHandler
-        {
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10)
-        };
-        return new HttpClient(handler, disposeHandler: true)
-        {
-            Timeout = TimeSpan.FromMinutes(10)
-        };
     }
 
     public Version CurrentVersion => _currentVersion;

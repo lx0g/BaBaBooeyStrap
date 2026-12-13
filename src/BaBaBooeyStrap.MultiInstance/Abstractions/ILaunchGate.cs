@@ -33,4 +33,27 @@ public interface ILaunchGate
     /// Formats a diagnostic warning message based on the current controller status.
     /// </summary>
     string BuildDiagnosticBlockedMessage(MultiInstanceStatus status);
+
+    /// <summary>
+    /// Asynchronously verifies whether the Roblox client launch is safe to proceed under the current multi-instance mode.
+    /// </summary>
+    Task<LaunchGateResult> VerifyLaunchReadinessAsync(bool multiInstanceEnabled, CancellationToken ct = default) =>
+        Task.FromResult(VerifyLaunchReadiness(multiInstanceEnabled));
+
+    /// <summary>
+    /// Asynchronously verifies launch readiness while honoring <c>-nohold</c> single-instance override requests.
+    /// </summary>
+    Task<LaunchGateResult> VerifyLaunchReadinessAsync(bool multiInstanceEnabled, bool noHoldRequested, CancellationToken ct = default) =>
+        noHoldRequested
+            ? Task.FromResult(new LaunchGateResult(
+                CanLaunch: true,
+                WarningMessage: null,
+                Status: new MultiInstanceStatus(false, false, false, Array.Empty<int>(), null)))
+            : VerifyLaunchReadinessAsync(multiInstanceEnabled, ct);
+
+    /// <summary>
+    /// Asynchronously ensures that the multi-instance controller holds the singleton mutex, enabling it if necessary.
+    /// </summary>
+    Task<bool> EnsureMutexOwnershipAsync(CancellationToken ct = default) =>
+        Task.FromResult(EnsureMutexOwnership());
 }

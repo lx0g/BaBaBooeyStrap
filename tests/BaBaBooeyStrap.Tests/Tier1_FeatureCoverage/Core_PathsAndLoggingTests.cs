@@ -8,6 +8,9 @@ using BaBaBooeyStrap.Tests.Mocks;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
+[Trait("Tier", "Tier1")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F01")]
 public sealed class Core_PathsAndLoggingTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -167,24 +170,46 @@ public sealed class Core_PathsAndLoggingTests : IClassFixture<MockRobloxEnvironm
     public void F2_Settings_Serialization_RoundTripsDefaultAndCustomValues()
     {
         // Arrange
-        string settingsFile = Path.Combine(_env.BaBaBooeyStrapPath, "test_settings_roundtrip.json");
-        var manager = new JsonManager<Settings>(settingsFile);
+        using var sandbox = new Infrastructure.TestSandboxPaths();
+        var manager = new SettingsStore(sandbox.SettingsFile);
 
         // Act
         manager.Prop.BootstrapperStyle = BootstrapperStyle.ByfronDialog;
-        manager.Prop.Theme = Theme.Dark;
+        manager.Prop.ThemePalette = ThemePalette.SakuraInk;
+        manager.Prop.ThemeMode = ThemeMode.Dark;
+        manager.Prop.UseAcrylicBackground = true;
+        manager.Prop.AcrylicBackgroundOpacity = 190;
+        manager.Prop.ReducedMotion = true;
+        manager.Prop.ChannelChangeMode = ChannelChangeMode.Prompt;
+        manager.Prop.BackgroundUpdatesEnabled = true;
+        manager.Prop.DeveloperMode = true;
+        manager.Prop.SelectedSoundPack = SoundPackPreset.OldJump;
         manager.Prop.BootstrapperTitle = "BaBaBooeyCustom";
         manager.Prop.MultiInstanceLaunchDelayMs = 2500;
         manager.Save();
 
-        var reloadedManager = new JsonManager<Settings>(settingsFile);
+        var reloadedManager = new SettingsStore(sandbox.SettingsFile);
         reloadedManager.Load();
 
         // Assert
+        reloadedManager.Prop.SettingsVersion.Should().Be(Settings.CurrentSettingsVersion);
         reloadedManager.Prop.BootstrapperStyle.Should().Be(BootstrapperStyle.ByfronDialog);
-        reloadedManager.Prop.Theme.Should().Be(Theme.Dark);
+        reloadedManager.Prop.ThemePalette.Should().Be(ThemePalette.SakuraInk);
+        reloadedManager.Prop.ThemeMode.Should().Be(ThemeMode.Dark);
+        reloadedManager.Prop.UseAcrylicBackground.Should().BeTrue();
+        reloadedManager.Prop.AcrylicBackgroundOpacity.Should().Be(190);
+        reloadedManager.Prop.ReducedMotion.Should().BeTrue();
+        reloadedManager.Prop.ChannelChangeMode.Should().Be(ChannelChangeMode.Prompt);
+        reloadedManager.Prop.BackgroundUpdatesEnabled.Should().BeTrue();
+        reloadedManager.Prop.DeveloperMode.Should().BeTrue();
+        reloadedManager.Prop.SelectedSoundPack.Should().Be(SoundPackPreset.OldJump);
         reloadedManager.Prop.BootstrapperTitle.Should().Be("BaBaBooeyCustom");
         reloadedManager.Prop.MultiInstanceLaunchDelayMs.Should().Be(2500);
+
+        string diskJson = File.ReadAllText(sandbox.SettingsFile);
+        diskJson.Should().NotContain("\"Theme\":");
+        diskJson.Should().NotContain("\"SelectedCustomTheme\":");
+        diskJson.Should().NotContain("\"CheckAppUpdates\":");
     }
 
     [Fact]

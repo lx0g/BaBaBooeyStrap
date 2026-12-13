@@ -48,19 +48,6 @@ public sealed class FastFlagsViewModel : ViewModelBase
         }
     }
 
-    public bool UseDisableAppPatch
-    {
-        get => _settings.UseDisableAppPatch;
-        set
-        {
-            if (_settings.UseDisableAppPatch != value)
-            {
-                _settings.UseDisableAppPatch = value;
-                OnPropertyChanged();
-            }
-        }
-    }
-
     public RenderingMode SelectedRenderingMode
     {
         get => _selectedRenderingMode;
@@ -276,6 +263,5 @@ public sealed class FastFlagsViewModel : ViewModelBase
     {
         LoadFastFlagPresets();
         OnPropertyChanged(nameof(UseFastFlagManager));
-        OnPropertyChanged(nameof(UseDisableAppPatch));
     }
 }

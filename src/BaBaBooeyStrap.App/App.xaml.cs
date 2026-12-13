@@ -1,3 +1,4 @@
+using BaBaBooeyStrap.Integrations.Companion;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
@@ -11,11 +12,16 @@ using BaBaBooeyStrap.App.Views;
 using BaBaBooeyStrap.App.Views.Dialogs;
 using BaBaBooeyStrap.Bootstrapper.Settings;
 using BaBaBooeyStrap.Core;
+using BaBaBooeyStrap.Core.Companion;
+using BaBaBooeyStrap.Core.Interop;
 using BaBaBooeyStrap.Core.Launch;
 using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.Integrations.Window;
+using BaBaBooeyStrap.MultiInstance;
 
 namespace BaBaBooeyStrap.App;
 
@@ -27,10 +33,65 @@ public partial class App : Application
     private bool _isShuttingDown;
     private bool _hasCheckedAppUpdateThisSession;
     private int _handlingDispatcherException;
-    private int _isTrayLaunching;
+    private CompanionHudOverlayWindow? _hudWindow;
+    private CommandBarOverlayWindow? _commandWindow;
+    private bool _commandEcoQoSActive;
+    internal AppServices? Services => _services;
+
+    internal enum CliStartupAction
+    {
+        RunWatcherAndExit,
+        RunUninstallAndExit,
+        RunBackgroundUpdaterAndExit,
+        RunInstall,
+        ExitCleanly,
+        EnableHold,
+        LaunchAccount,
+        ShowMenu,
+        LaunchPlayer
+    }
+
+    internal static CliStartupAction ResolveCliStartupAction(LaunchSettings launchSettings)
+    {
+        ArgumentNullException.ThrowIfNull(launchSettings);
+
+        if (launchSettings.WatcherFlag.Active) return CliStartupAction.RunWatcherAndExit;
+        if (launchSettings.UninstallFlag.Active) return CliStartupAction.RunUninstallAndExit;
+        if (launchSettings.BackgroundUpdaterFlag.Active) return CliStartupAction.RunBackgroundUpdaterAndExit;
+        if (launchSettings.InstallFlag.Active && !launchSettings.TestModeFlag.Active) return CliStartupAction.RunInstall;
+
+        if (launchSettings.NoLaunchFlag.Active &&
+            !launchSettings.MenuFlag.Active &&
+            launchSettings.RobloxLaunchMode == LaunchMode.None &&
+            !launchSettings.AccountFlag.Active &&
+            !launchSettings.HoldFlag.Active)
+        {
+            return CliStartupAction.ExitCleanly;
+        }
+
+        if (launchSettings.HoldFlag.Active) return CliStartupAction.EnableHold;
+        if (launchSettings.AccountFlag.Active) return CliStartupAction.LaunchAccount;
+        if (launchSettings.MenuFlag.Active) return CliStartupAction.ShowMenu;
+
+        if (launchSettings.RobloxLaunchMode == LaunchMode.None)
+        {
+            return launchSettings.QuietFlag.Active ? CliStartupAction.ExitCleanly : CliStartupAction.ShowMenu;
+        }
+
+        return CliStartupAction.LaunchPlayer;
+    }
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+        try
+        {
+            System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
+        }
+        catch (InvalidOperationException)
+        {
+            // HighDpiMode may already be set when hosted inside a unit test runner
+        }
+
         base.OnStartup(e);
 
         DispatcherUnhandledException += OnDispatcherUnhandledException;
@@ -40,30 +101,33 @@ public partial class App : Application
         try
         {
             _services = AppServiceConfiguration.CreateCoreServices(initializeGlobalEnvironment: true);
-            _services.GlobalSettingsGuard?.RecoverOnStartup();
             ScheduleOldUpdateCleanup(e.Args, _services.Paths.Base);
             _ = Task.Run(() =>
             {
                 try { AddAccountDialog.CleanupOrphanedWebViewProfiles(Path.GetTempPath()); } catch { }
             });
             var appSettings = _services.SettingsManager.Prop;
+            var launchSettings = new LaunchSettings(e.Args);
+            _isQuietMode = launchSettings.QuietFlag.Active;
 
-            if (appSettings.WPFSoftwareRender)
+            if (appSettings.WPFSoftwareRender || launchSettings.NoGPUFlag.Active)
             {
                 RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
             }
 
             LocalizationService.Instance.ApplyLanguage(appSettings.Language);
-            ThemeService.ApplyTheme(
-                appSettings.Theme,
-                appSettings.UseAcrylicBackground
-                    ? Wpf.Ui.Controls.WindowBackdropType.Acrylic
-                    : Wpf.Ui.Controls.WindowBackdropType.Mica);
+            var startupBackdrop = appSettings.UseAcrylicBackground
+                ? Wpf.Ui.Controls.WindowBackdropType.Acrylic
+                : Wpf.Ui.Controls.WindowBackdropType.Mica;
+            ThemeService.ApplyTheme(appSettings.ThemeMode, startupBackdrop);
+            var startupAppTheme = ThemeService.ResolveApplicationTheme(appSettings.ThemeMode);
+            ThemeService.ApplyWorkspacePalette(
+                Resources,
+                appSettings.ThemePalette,
+                startupAppTheme == Wpf.Ui.Appearance.ApplicationTheme.Light,
+                appSettings.UseAcrylicBackground ? appSettings.AcrylicBackgroundOpacity : byte.MaxValue);
 
-            var launchSettings = new LaunchSettings(e.Args);
-            _isQuietMode = launchSettings.QuietFlag.Active;
-
-            // 1. Immediate dedicated modes (Watcher / Uninstall) bypass single-instance UI guard
+            // 1. Immediate dedicated modes (Watcher / Uninstall / BackgroundUpdater) bypass single-instance UI guard
             if (launchSettings.WatcherFlag.Active)
             {
                 await RunDedicatedWatcherModeAsync(launchSettings);
@@ -74,6 +138,16 @@ public partial class App : Application
             if (launchSettings.UninstallFlag.Active)
             {
                 RunUninstallMode(launchSettings);
+                ShutdownApp(0);
+                return;
+            }
+
+            if (launchSettings.BackgroundUpdaterFlag.Active)
+            {
+                if (_services.BackgroundPrefetchService != null)
+                {
+                    await _services.BackgroundPrefetchService.PrefetchOnceAsync(ignoreSettingsToggle: true);
+                }
                 ShutdownApp(0);
                 return;
             }
@@ -104,6 +178,8 @@ public partial class App : Application
                 }
             }
 
+            await BaBaBooeyStrap.Bootstrapper.Profiles.ExperienceProfileService.RecoverGlobalAsync(_services.Paths.RobloxGlobalSettings, _services.Paths.Base);
+            _services.GlobalSettingsGuard?.RecoverOnStartup();
             ipc.ArgumentsReceived += (_, forwardedArgs) =>
             {
                 Dispatcher.InvokeAsync(() => HandleForwardedCliArgs(forwardedArgs));
@@ -124,6 +200,7 @@ public partial class App : Application
                 onLaunchRoblox: () => _ = LaunchPlayerFromTrayOrSettingsAsync(new LaunchSettings()),
                 onToggleMultiInstance: ToggleMultiInstanceFromTray,
                 onExitRequested: HandleTrayExitRequested,
+                headlessMode: !appSettings.ShowLauncherTrayIcon,
                 onQuickLaunchAccount: (acc, target) => _ = LaunchAccountFromTrayAsync(acc, target));
 
             orchestrator.ActiveServersChanged += (_, _) => _services?.TrayWrapper?.RefreshServerLocationStatus();
@@ -138,6 +215,101 @@ public partial class App : Application
 
             var switcherCoordinator = AppServiceConfiguration.CreateWindowSwitcherCoordinator(_services);
             switcherCoordinator.Initialize();
+            var audioController = _services.WasapiAudioController ?? new WasapiAudioController();
+            var processErgonomics = _services.ProcessErgonomicsService ?? new ProcessErgonomicsService();
+            _services.WasapiAudioController = audioController;
+            _services.ProcessErgonomicsService = processErgonomics;
+            _services.Hud = new CompanionHudStateService(
+                switcherCoordinator.Tracker,
+                _services.History,
+                _services.Timers,
+                audioController,
+                processErgonomics,
+                () =>
+                {
+                    var current = _services.SettingsManager.Prop;
+                    return current.Companion.ComplianceAcknowledged ? current.Companion : new CompanionSettings();
+                },
+                matchmaking: _services.RoValraService);
+            _services.Hud.SnapshotChanged += (_, snapshot) => Dispatcher.InvokeAsync(() =>
+            {
+                if (_isShuttingDown) return;
+                var current = _services.SettingsManager.Prop;
+                if (!current.Companion.ComplianceAcknowledged || !current.Companion.HudEnabled)
+                {
+                    _hudWindow?.Hide();
+                    return;
+                }
+
+                var focused = switcherCoordinator.Tracker.GetFocusedInstance();
+                if (focused != null)
+                {
+                    bool isLight = ThemeService.ResolveApplicationTheme(current.ThemeMode) == Wpf.Ui.Appearance.ApplicationTheme.Light;
+                    _hudWindow ??= new CompanionHudOverlayWindow();
+                    _hudWindow.Refresh(
+                        focused.WindowHandle,
+                        current.Companion,
+                        snapshot,
+                        current.UiStyle,
+                        current.ThemePalette,
+                        isLight,
+                        current.AnimationIntensity);
+                }
+                else
+                {
+                    _hudWindow?.Hide();
+                }
+            });
+            if (_services.GlobalHotkeyService is { } hotkeys)
+            {
+                hotkeys.ToggleHud += (_, _) => ToggleCompanionHudState(_services.SettingsManager.Prop, switcherCoordinator);
+                hotkeys.OpenCommands += (_, _) =>
+                {
+                    var current = _services.SettingsManager.Prop;
+                    if (!current.Companion.ComplianceAcknowledged) return;
+                    if (_commandWindow?.IsVisible == true)
+                    {
+                        _commandWindow.CloseWithFocusRestore();
+                        return;
+                    }
+
+                    nint targetHwnd = switcherCoordinator.Tracker.GetFocusedInstance()?.WindowHandle ?? User32.GetForegroundWindow();
+                    var callbacks = new CommandBarActionCallbacks
+                    {
+                        QuickSwitcher = switcherCoordinator.ShowQuickSwitcher,
+                        NextWindow = switcherCoordinator.CycleNextInstance,
+                        TileGrid = () => switcherCoordinator.TileInstances(WindowTilingMode.SingleMonitorGrid),
+                        ToggleMute = hwnd => _ = ToggleMuteForTargetAsync(hwnd, switcherCoordinator, audioController),
+                        ToggleBorderless = hwnd => _ = ToggleBorderlessForTargetAsync(hwnd, processErgonomics),
+                        ToggleEcoQoS = hwnd => _ = ToggleEcoQoSForTargetAsync(hwnd, _services.SettingsManager.Prop.Companion, switcherCoordinator, processErgonomics),
+                        StartStopwatch = () => _services.Timers.StartStopwatch(LocalizationService.Instance["Str_V2_Stopwatch"]),
+                        ToggleHud = () => ToggleCompanionHudState(_services.SettingsManager.Prop, switcherCoordinator)
+                    };
+
+                    bool isLight = ThemeService.ResolveApplicationTheme(current.ThemeMode) == Wpf.Ui.Appearance.ApplicationTheme.Light;
+                    _commandWindow = new CommandBarOverlayWindow(
+                        callbacks,
+                        targetHwnd,
+                        current.UiStyle,
+                        current.ThemePalette,
+                        isLight,
+                        current.AnimationIntensity);
+                    _commandWindow.Closed += (_, _) => _commandWindow = null;
+                    _commandWindow.Show();
+                    _commandWindow.Activate();
+                };
+            }
+            if (appSettings.Companion.ComplianceAcknowledged) await _services.Hud.StartAsync();
+
+            if (appSettings.BackgroundUpdatesEnabled &&
+                !launchSettings.TestModeFlag.Active &&
+                !launchSettings.InstallFlag.Active &&
+                !launchSettings.BackgroundUpdaterFlag.Active)
+            {
+                _services.BackgroundPrefetchService?.StartIdlePrefetch(
+                    TimeSpan.FromSeconds(15),
+                    isLaunchActive: () => _services.GlobalSettingsGuard?.IsLaunchInProgress == true);
+            }
 
             // 5. Route initial CLI command
             await RouteCliCommandAsync(launchSettings);
@@ -275,7 +447,25 @@ public partial class App : Application
         var orchestrator = _services.Orchestrator;
         var trayWrapper = _services.TrayWrapper;
 
-        if (launchSettings.InstallFlag.Active)
+        if (launchSettings.TestModeFlag.Active)
+        {
+            Logger.InfoStatic("App.Cli", "TestMode active: Versions/, RobloxState.json, cleaner deletions, and registry writes are isolated.");
+            if (!launchSettings.QuietFlag.Active && !stateManager.Prop.TestModeWarningShown)
+            {
+                FluentDialogService.ShowInfo(
+                    "BaBaBooeyStrap — Test Mode",
+                    "Test mode is active. Package deployment, cleanup, and Windows registry changes are running in dry-run isolation.");
+                stateManager.Prop.TestModeWarningShown = true;
+                stateManager.Save();
+            }
+        }
+
+        if (launchSettings.UpgradeFlag.Active)
+        {
+            TriggerBackgroundAppUpdateCheckIfDue(forceBypassCooldown: true);
+        }
+
+        if (launchSettings.InstallFlag.Active && !launchSettings.TestModeFlag.Active)
         {
             installer.Install();
             trayWrapper?.ShowBalloonNotification(
@@ -306,34 +496,11 @@ public partial class App : Application
             !launchSettings.HoldFlag.Active &&
             !launchSettings.NoLaunchFlag.Active)
         {
-            var firstRun = new FirstRunDialog(settingsManager.Prop);
-            if (firstRun.ShowDialog() != true)
-            {
-                ShutdownApp(0);
-                return;
-            }
-
-            installer.Install(
-                createDesktopShortcut: firstRun.CreateDesktopShortcut,
-                createStartMenuShortcuts: true,
-                registerProtocols: firstRun.RegisterProtocols);
-
-            if (settingsManager.Prop.MultiInstanceEnabled)
-                orchestrator?.MultiInstanceController.Enable();
-            else
-                orchestrator?.MultiInstanceController.Disable();
-
-            if (settingsManager.Prop.RunOnStartup)
-            {
-                string startupExe = File.Exists(_services.Paths.Application) ? _services.Paths.Application : _services.Paths.Process;
-                WindowsRegistry.SetAppStartup(startupExe, true);
-            }
-
-            stateManager.Prop.OnboardingCompleted = true;
-            settingsManager.Save();
-            stateManager.Save();
+            ShowMainWindow();
+            return;
         }
         else if (!launchSettings.QuietFlag.Active &&
+            !launchSettings.TestModeFlag.Active &&
             (string.IsNullOrWhiteSpace(stateManager.Prop.InstallLocation) ||
              !installer.IsInstalledHere() ||
              installer.NeedsInstallSync() ||
@@ -342,42 +509,32 @@ public partial class App : Application
             installer.Install(createDesktopShortcut: false, createStartMenuShortcuts: true, registerProtocols: true);
         }
 
-        if (launchSettings.NoLaunchFlag.Active &&
-            !launchSettings.MenuFlag.Active &&
-            launchSettings.RobloxLaunchMode == LaunchMode.None &&
-            !launchSettings.AccountFlag.Active &&
-            !launchSettings.HoldFlag.Active)
+        var action = ResolveCliStartupAction(launchSettings);
+        switch (action)
         {
-            return;
-        }
+            case CliStartupAction.ExitCleanly:
+                ShutdownApp(0);
+                return;
+            case CliStartupAction.EnableHold:
+                orchestrator?.MultiInstanceController.Enable();
+                _mainWindow?.ViewModel.AccountManagement.RefreshMultiInstanceStatus();
+                trayWrapper?.RefreshMultiInstanceMenuStatus();
 
-        if (launchSettings.HoldFlag.Active)
-        {
-            orchestrator?.MultiInstanceController.Enable();
-            _mainWindow?.ViewModel.AccountManagement.RefreshMultiInstanceStatus();
-            trayWrapper?.RefreshMultiInstanceMenuStatus();
-
-            if (launchSettings.MenuFlag.Active)
-            {
+                if (launchSettings.MenuFlag.Active)
+                {
+                    ShowMainWindow();
+                }
+                return;
+            case CliStartupAction.LaunchAccount:
+                await LaunchAccountFromCliAsync(launchSettings);
+                return;
+            case CliStartupAction.ShowMenu:
                 ShowMainWindow();
-            }
-            return;
+                return;
+            default:
+                await LaunchPlayerFromTrayOrSettingsAsync(launchSettings);
+                return;
         }
-
-        if (launchSettings.AccountFlag.Active)
-        {
-            await LaunchAccountFromCliAsync(launchSettings);
-            return;
-        }
-
-        if (launchSettings.MenuFlag.Active ||
-            (launchSettings.RobloxLaunchMode == LaunchMode.None && !launchSettings.NoLaunchFlag.Active))
-        {
-            ShowMainWindow();
-            return;
-        }
-
-        await LaunchPlayerFromTrayOrSettingsAsync(launchSettings);
     }
 
     private async void HandleForwardedCliArgs(string[] args)
@@ -393,7 +550,19 @@ public partial class App : Application
                 return;
             }
 
-            if (forwarded.HoldFlag.Active)
+            if (forwarded.UpgradeFlag.Active)
+            {
+                TriggerBackgroundAppUpdateCheckIfDue(forceBypassCooldown: true);
+            }
+
+            if (forwarded.NoHoldFlag.Active && _services?.Orchestrator != null)
+            {
+                _services.Orchestrator.MultiInstanceController.Disable();
+                _mainWindow?.ViewModel.AccountManagement.RefreshMultiInstanceStatus();
+                _services.TrayWrapper?.RefreshMultiInstanceMenuStatus();
+            }
+
+            if (forwarded.HoldFlag.Active && !forwarded.NoHoldFlag.Active)
             {
                 _services?.Orchestrator?.MultiInstanceController.Enable();
                 _mainWindow?.ViewModel.AccountManagement.RefreshMultiInstanceStatus();
@@ -542,37 +711,10 @@ public partial class App : Application
             dialog.ShowBootstrapper();
         }
 
-        IAsyncDisposable? guardSession = null;
-        var pidsToProtect = new HashSet<int>();
-        var primaryPids = new HashSet<int>();
-        bool shouldProtect = false;
-
         try
         {
-            if (globalSettingsGuard != null)
-            {
-                guardSession = await globalSettingsGuard.BeginLaunchSessionAsync(cts.Token);
-            }
-
             string effectiveTarget = RobloxLauncher.BuildEffectiveTargetInput(rawTarget, jobId);
             var parsedTarget = RobloxLauncher.ParseTargetInput(effectiveTarget);
-
-            var previousPids = orchestrator.ProcessSupervisor.CaptureRunningClientPids();
-            bool isPrimary = account.IsPrimary;
-            bool hasOverride = !isPrimary && account.RobloxSettings?.HasOverrides == true;
-            shouldProtect = hasOverride ||
-                            isPrimary ||
-                            (effectiveMultiInstance && previousPids.Count > 0) ||
-                            (globalSettingsGuard?.IsProtectionActive == true);
-
-            if (shouldProtect && globalSettingsGuard != null)
-            {
-                globalSettingsGuard.EnsureBackupCaptured();
-                if (hasOverride)
-                {
-                    globalSettingsGuard.ApplyProfileForLaunch(account.RobloxSettings!);
-                }
-            }
 
             var progress = dialog?.ViewModel;
             void UpdateStatus(string msg)
@@ -581,15 +723,162 @@ public partial class App : Application
                 Dispatcher.InvokeAsync(() => dialog.Message = msg);
             }
 
-            var result = await orchestrator.LaunchAccountAsync(
-                account,
-                parsedTarget,
-                progress,
-                UpdateStatus,
-                skipDeploymentCheck: false,
-                skipBetterMatchmaking: false,
-                cts.Token,
-                disableMultiInstanceForLaunch: forceDisableMultiInstance);
+            async Task<LaunchResult> RunGuardedAccountLaunchAsync(
+                Func<CancellationToken, Task<LaunchResult>> launchAction,
+                CancellationToken token)
+            {
+                IAsyncDisposable? guardSession = null;
+                var pidsToProtect = new HashSet<int>();
+                var primaryPids = new HashSet<int>();
+                bool shouldProtect = false;
+
+                try
+                {
+                    if (globalSettingsGuard != null)
+                    {
+                        guardSession = await globalSettingsGuard.BeginLaunchSessionAsync(token);
+                    }
+
+                    var previousPids = orchestrator.ProcessSupervisor.CaptureRunningClientPids();
+                    bool isPrimary = account.IsPrimary;
+                    bool hasOverride = !isPrimary && account.RobloxSettings?.HasOverrides == true;
+                    shouldProtect = hasOverride ||
+                                    isPrimary ||
+                                    (effectiveMultiInstance && previousPids.Count > 0) ||
+                                    (globalSettingsGuard?.IsProtectionActive == true);
+
+                    if (shouldProtect && globalSettingsGuard != null)
+                    {
+                        globalSettingsGuard.EnsureBackupCaptured();
+                        if (hasOverride)
+                        {
+                            globalSettingsGuard.ApplyProfileForLaunch(account.RobloxSettings!);
+                        }
+                    }
+
+                    var innerResult = await launchAction(token);
+                    if (dialog != null)
+                    {
+                        _ = Dispatcher.InvokeAsync(() => dialog.CloseBootstrapper());
+                    }
+
+                    if (innerResult.Success)
+                    {
+                        if (innerResult.ProcessId.HasValue)
+                        {
+                            if (isPrimary)
+                            {
+                                primaryPids.Add(innerResult.ProcessId.Value);
+                            }
+                            else
+                            {
+                                pidsToProtect.Add(innerResult.ProcessId.Value);
+                            }
+                        }
+
+                        if (shouldProtect)
+                        {
+                            var waitResult = await orchestrator.ProcessSupervisor.WaitForNewClientMainWindowAsync(
+                                previousPids,
+                                ct: token);
+                            if (waitResult.ProcessId.HasValue)
+                            {
+                                if (isPrimary)
+                                {
+                                    primaryPids.Add(waitResult.ProcessId.Value);
+                                }
+                                else
+                                {
+                                    pidsToProtect.Add(waitResult.ProcessId.Value);
+                                }
+                            }
+                        }
+
+                        if (effectiveMultiInstance)
+                        {
+                            foreach (int existingPid in previousPids)
+                            {
+                                pidsToProtect.Add(existingPid);
+                            }
+                        }
+                    }
+
+                    return innerResult;
+                }
+                finally
+                {
+                    if (guardSession != null && globalSettingsGuard != null)
+                    {
+                        try
+                        {
+                            globalSettingsGuard.RestoreOriginalAndProtect(
+                                pidsToProtect,
+                                enableReadOnlyProtection: shouldProtect && pidsToProtect.Count > 0,
+                                primaryPids: primaryPids);
+                        }
+                        catch { }
+                    }
+
+                    if (guardSession != null)
+                    {
+                        try { await guardSession.DisposeAsync(); } catch { }
+                    }
+                }
+            }
+
+            var launchRequest = new LaunchRequest(
+                Account: account,
+                Target: parsedTarget,
+                RawTargetInput: rawTarget,
+                JobId: jobId,
+                QuietMode: quietMode,
+                ForceDisableMultiInstance: forceDisableMultiInstance);
+
+            LaunchResult result;
+            if (orchestrator.LaunchCoordinator is LaunchCoordinator concreteCoordinator)
+            {
+                var execution = await concreteCoordinator.LaunchAsync(
+                    launchRequest,
+                    async (queuedReq, token) =>
+                    {
+                        var innerResult = await RunGuardedAccountLaunchAsync(
+                            innerToken => orchestrator.LaunchAccountDirectAsync(
+                                queuedReq.Account ?? account,
+                                queuedReq.Target ?? parsedTarget,
+                                progress,
+                                UpdateStatus,
+                                queuedReq.SkipDeploymentCheck,
+                                queuedReq.SkipBetterMatchmaking,
+                                innerToken,
+                                queuedReq.ForceDisableMultiInstance),
+                            token);
+                        return new LaunchExecutionResult(innerResult.Success, innerResult, innerResult.ProcessId, innerResult.ErrorMessage);
+                    },
+                    cts.Token);
+                result = execution.LaunchResult ?? new LaunchResult(
+                    execution.Success,
+                    string.Empty,
+                    parsedTarget,
+                    DateTimeOffset.UtcNow,
+                    execution.ProcessId,
+                    execution.ErrorMessage);
+            }
+            else
+            {
+                result = await RunGuardedAccountLaunchAsync(
+                    async innerToken =>
+                    {
+                        var execution = await orchestrator.LaunchCoordinator.LaunchAsync(launchRequest, innerToken);
+                        return execution.LaunchResult ?? new LaunchResult(
+                            execution.Success,
+                            string.Empty,
+                            parsedTarget,
+                            DateTimeOffset.UtcNow,
+                            execution.ProcessId,
+                            execution.ErrorMessage);
+                    },
+                    cts.Token);
+            }
 
             dialog?.CloseBootstrapper();
 
@@ -599,49 +888,6 @@ public partial class App : Application
                 account.LastLaunchedAt = launchedAt;
                 accountStore.UpdateLastLaunchedAt(account.Id, launchedAt);
                 _mainWindow?.ViewModel.AccountManagement.ReloadAccounts();
-
-                if (result.ProcessId.HasValue)
-                {
-                    if (isPrimary)
-                    {
-                        primaryPids.Add(result.ProcessId.Value);
-                    }
-                    else
-                    {
-                        pidsToProtect.Add(result.ProcessId.Value);
-                    }
-                }
-
-                if (shouldProtect)
-                {
-                    var waitResult = await orchestrator.ProcessSupervisor.WaitForNewClientMainWindowAsync(
-                        previousPids,
-                        ct: cts.Token);
-                    if (waitResult.ProcessId.HasValue)
-                    {
-                        if (isPrimary)
-                        {
-                            primaryPids.Add(waitResult.ProcessId.Value);
-                        }
-                        else
-                        {
-                            pidsToProtect.Add(waitResult.ProcessId.Value);
-                        }
-                    }
-
-                    if (hasOverride)
-                    {
-                        await Task.Delay(1200, cts.Token);
-                    }
-                }
-
-                if (effectiveMultiInstance)
-                {
-                    foreach (int existingPid in previousPids)
-                    {
-                        pidsToProtect.Add(existingPid);
-                    }
-                }
             }
             else if (!quietMode)
             {
@@ -669,22 +915,6 @@ public partial class App : Application
         finally
         {
             dialog?.CloseBootstrapper();
-            if (globalSettingsGuard != null)
-            {
-                try
-                {
-                    globalSettingsGuard.RestoreOriginalAndProtect(
-                        pidsToProtect,
-                        enableReadOnlyProtection: shouldProtect && pidsToProtect.Count > 0,
-                        primaryPids: primaryPids);
-                }
-                catch { }
-            }
-
-            if (guardSession != null)
-            {
-                try { await guardSession.DisposeAsync(); } catch { }
-            }
         }
     }
 
@@ -696,7 +926,11 @@ public partial class App : Application
         {
             _mainWindow = AppServiceConfiguration.CreateMainWindow(
                 _services,
-                onLaunchRequested: () => _ = LaunchPlayerFromTrayOrSettingsAsync(new LaunchSettings()));
+                onLaunchRequested: () => _ = LaunchPlayerFromTrayOrSettingsAsync(new LaunchSettings()),
+                needsOnboardingProvider: () => !_services.StateManager.Prop.OnboardingCompleted && string.IsNullOrWhiteSpace(_services.StateManager.Prop.InstallLocation),
+                onCompleteOnboarding: (_, _, desktopShortcutFlag, registerProtocolsFlag, _) => CompleteOnboardingFromWebUi(
+                    desktopShortcutFlag == 1,
+                    registerProtocolsFlag == 1));
 
             _mainWindow.Closed += (_, _) =>
             {
@@ -718,21 +952,51 @@ public partial class App : Application
         TriggerBackgroundAppUpdateCheckIfDue();
     }
 
-    private void TriggerBackgroundAppUpdateCheckIfDue()
+    private void CompleteOnboardingFromWebUi(bool createDesktopShortcut, bool registerProtocols)
     {
-        if (_hasCheckedAppUpdateThisSession || _isShuttingDown || _services?.AppUpdateService == null)
+        if (_services == null) return;
+        var installer = _services.InstallerService;
+        var settingsManager = _services.SettingsManager;
+        var stateManager = _services.StateManager;
+        var orchestrator = _services.Orchestrator;
+
+        installer.Install(
+            createDesktopShortcut: createDesktopShortcut,
+            createStartMenuShortcuts: true,
+            registerProtocols: registerProtocols);
+
+        if (settingsManager.Prop.MultiInstanceEnabled)
+            orchestrator?.MultiInstanceController.Enable();
+        else
+            orchestrator?.MultiInstanceController.Disable();
+
+        if (settingsManager.Prop.RunOnStartup)
+        {
+            string startupExe = File.Exists(_services.Paths.Application) ? _services.Paths.Application : _services.Paths.Process;
+            WindowsRegistry.SetAppStartup(startupExe, true);
+        }
+
+        stateManager.Prop.OnboardingCompleted = true;
+        settingsManager.Save();
+        stateManager.Save();
+    }
+
+    private void TriggerBackgroundAppUpdateCheckIfDue(bool forceBypassCooldown = false)
+    {
+        if ((!forceBypassCooldown && _hasCheckedAppUpdateThisSession) || _isShuttingDown || _services?.AppUpdateService == null)
         {
             return;
         }
 
         var settings = _services.SettingsManager.Prop;
         var stateManager = _services.StateManager;
-        if (!settings.CheckAppUpdates)
+        if (!forceBypassCooldown && !settings.CheckForAppUpdates)
         {
             return;
         }
 
-        if (stateManager.Prop.LastAppUpdateCheck is { } lastCheck &&
+        if (!forceBypassCooldown &&
+            stateManager.Prop.LastAppUpdateCheck is { } lastCheck &&
             DateTimeOffset.UtcNow - lastCheck < TimeSpan.FromHours(6))
         {
             return;
@@ -791,95 +1055,265 @@ public partial class App : Application
         });
     }
 
-    private async Task LaunchPlayerFromTrayOrSettingsAsync(LaunchSettings launchSettings)
+    internal Settings? GetActiveSettingsOrDefault() => _services?.SettingsManager.Prop;
+
+    internal void HideCompanionHud() => _hudWindow?.Hide();
+
+    internal void RefreshCompanionHudNow()
+    {
+        if (_isShuttingDown || _services == null) return;
+        var companion = _services.SettingsManager.Prop.Companion;
+        if (!companion.ComplianceAcknowledged || !companion.HudEnabled)
+        {
+            _hudWindow?.Hide();
+            return;
+        }
+
+        var focused = _services.WindowSwitcherCoordinator?.Tracker.GetFocusedInstance();
+        if (focused != null && _services.Hud != null)
+        {
+            var appSettings = _services.SettingsManager.Prop;
+            bool isLight = ThemeService.ResolveApplicationTheme(appSettings.ThemeMode) == Wpf.Ui.Appearance.ApplicationTheme.Light;
+            _hudWindow ??= new CompanionHudOverlayWindow();
+            _hudWindow.Refresh(
+                focused.WindowHandle,
+                companion,
+                _services.Hud.CurrentSnapshot,
+                appSettings.UiStyle,
+                appSettings.ThemePalette,
+                isLight,
+                appSettings.AnimationIntensity);
+        }
+        else
+        {
+            _hudWindow?.Hide();
+        }
+    }
+
+    private void ToggleCompanionHudState(Settings appSettings, WindowSwitcherCoordinator switcherCoordinator)
+    {
+        if (!appSettings.Companion.ComplianceAcknowledged) return;
+        appSettings.Companion.HudEnabled = !appSettings.Companion.HudEnabled;
+        _mainWindow?.ViewModel.Companion.RefreshFromSettings();
+
+        if (!appSettings.Companion.HudEnabled)
+        {
+            _hudWindow?.Hide();
+            return;
+        }
+
+        var focused = switcherCoordinator.Tracker.GetFocusedInstance();
+        if (focused != null && _services?.Hud != null)
+        {
+            bool isLight = ThemeService.ResolveApplicationTheme(appSettings.ThemeMode) == Wpf.Ui.Appearance.ApplicationTheme.Light;
+            _hudWindow ??= new CompanionHudOverlayWindow();
+            _hudWindow.Refresh(
+                focused.WindowHandle,
+                appSettings.Companion,
+                _services.Hud.CurrentSnapshot,
+                appSettings.UiStyle,
+                appSettings.ThemePalette,
+                isLight,
+                appSettings.AnimationIntensity);
+        }
+    }
+
+    private static int ResolveTargetPid(nint targetHwnd, WindowSwitcherCoordinator switcherCoordinator)
+    {
+        if (targetHwnd != nint.Zero && User32.IsWindow(targetHwnd))
+        {
+            User32.GetWindowThreadProcessId(targetHwnd, out uint pid);
+            if (pid > 0)
+            {
+                return (int)pid;
+            }
+        }
+
+        return switcherCoordinator.Tracker.GetFocusedInstance()?.ProcessId
+            ?? switcherCoordinator.GetRunningInstances().FirstOrDefault()?.ProcessId
+            ?? 0;
+    }
+
+    private static async Task ToggleMuteForTargetAsync(
+        nint targetHwnd,
+        WindowSwitcherCoordinator switcherCoordinator,
+        IWasapiAudioController audio)
+    {
+        try
+        {
+            int pid = ResolveTargetPid(targetHwnd, switcherCoordinator);
+            if (pid <= 0) return;
+
+            bool currentMuted = await audio.IsProcessMutedAsync(pid).ConfigureAwait(false) == true;
+            await audio.SetProcessMutedAsync(pid, !currentMuted).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Current.Debug("App.CommandBar", $"ToggleMute failed: {ex.Message}");
+        }
+    }
+
+    private static async Task ToggleBorderlessForTargetAsync(
+        nint targetHwnd,
+        IProcessErgonomicsService ergonomics)
+    {
+        try
+        {
+            if (targetHwnd == nint.Zero || !User32.IsWindow(targetHwnd) || ergonomics is not ProcessErgonomicsService concrete)
+            {
+                return;
+            }
+
+            uint style = unchecked((uint)User32.GetWindowLongPtr(targetHwnd, User32.GWL_STYLE).ToInt64());
+            bool currentlyBorderless = (style & User32.WS_CAPTION) == 0 && (style & User32.WS_POPUP) != 0;
+            await concrete.SetWindowBorderlessAsync(targetHwnd, !currentlyBorderless).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Current.Debug("App.CommandBar", $"ToggleBorderless failed: {ex.Message}");
+        }
+    }
+
+    private async Task ToggleEcoQoSForTargetAsync(
+        nint targetHwnd,
+        CompanionSettings companion,
+        WindowSwitcherCoordinator switcherCoordinator,
+        IProcessErgonomicsService ergonomics)
+    {
+        try
+        {
+            int pid = ResolveTargetPid(targetHwnd, switcherCoordinator);
+            if (pid <= 0) return;
+
+            _commandEcoQoSActive = !_commandEcoQoSActive;
+            var priority = _commandEcoQoSActive ? ProcessPriorityClass.BelowNormal : companion.ActiveInstancePriority;
+            await ergonomics.ApplyProcessProfileAsync(pid, priority, _commandEcoQoSActive).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Current.Debug("App.CommandBar", $"ToggleEcoQoS failed: {ex.Message}");
+        }
+    }
+
+    internal async Task LaunchPlayerFromTrayOrSettingsAsync(LaunchSettings launchSettings)
     {
         if (_services?.Orchestrator == null) return;
-        if (Interlocked.CompareExchange(ref _isTrayLaunching, 1, 0) != 0)
+
+        var orchestrator = _services.Orchestrator;
+        var settingsManager = _services.SettingsManager;
+        var trayWrapper = _services.TrayWrapper;
+
+        if (!launchSettings.QuietFlag.Active && settingsManager.Prop.ConfirmLaunches)
         {
-            return;
+            bool confirmed = FluentDialogService.ShowConfirm(
+                LocalizationService.Instance.GetString("Str_Dialog_ConfirmLaunchTitle"),
+                LocalizationService.Instance.GetString("Str_Dialog_ConfirmLaunchGenericMessage"),
+                confirmText: LocalizationService.Instance.GetString("Str_Common_Launch"));
+            if (!confirmed)
+            {
+                return;
+            }
+        }
+
+        using var cts = new CancellationTokenSource();
+        IBootstrapperDialog? dialog = null;
+
+        if (!launchSettings.QuietFlag.Active)
+        {
+            dialog = BootstrapperDialogFactory.Create(settingsManager.Prop, cts, _services.Paths);
+            dialog.ShowBootstrapper();
         }
 
         try
         {
-            var orchestrator = _services.Orchestrator;
-            var settingsManager = _services.SettingsManager;
-            var trayWrapper = _services.TrayWrapper;
-
-            if (!launchSettings.QuietFlag.Active && settingsManager.Prop.ConfirmLaunches)
+            var progress = dialog?.ViewModel;
+            void UpdateStatus(string msg)
             {
-                bool confirmed = FluentDialogService.ShowConfirm(
-                    LocalizationService.Instance.GetString("Str_Dialog_ConfirmLaunchTitle"),
-                    LocalizationService.Instance.GetString("Str_Dialog_ConfirmLaunchGenericMessage"),
-                    confirmText: LocalizationService.Instance.GetString("Str_Common_Launch"));
-                if (!confirmed)
-                {
-                    return;
-                }
+                if (dialog == null) return;
+                Dispatcher.InvokeAsync(() => dialog.Message = msg);
             }
 
-            using var cts = new CancellationTokenSource();
-            IBootstrapperDialog? dialog = null;
-
-            if (!launchSettings.QuietFlag.Active)
+            var launchRequest = new LaunchRequest(LaunchSettings: launchSettings, QuietMode: launchSettings.QuietFlag.Active);
+            LaunchResult result;
+            if (orchestrator.LaunchCoordinator is LaunchCoordinator concreteCoordinator)
             {
-                dialog = BootstrapperDialogFactory.Create(settingsManager.Prop, cts, _services.Paths);
-                dialog.ShowBootstrapper();
+                var execution = await concreteCoordinator.LaunchAsync(
+                    launchRequest,
+                    async (queuedReq, token) =>
+                    {
+                        await using var session = _services.GlobalSettingsGuard == null
+                            ? null
+                            : await _services.GlobalSettingsGuard.BeginLaunchSessionAsync(token);
+                        var innerResult = await orchestrator.LaunchPlayerDirectAsync(
+                            queuedReq.LaunchSettings ?? launchSettings,
+                            progress,
+                            UpdateStatus,
+                            queuedReq.SkipDeploymentCheck,
+                            token);
+                        return new LaunchExecutionResult(innerResult.Success, innerResult, innerResult.ProcessId, innerResult.ErrorMessage);
+                    },
+                    cts.Token);
+                result = execution.LaunchResult ?? new LaunchResult(
+                    execution.Success,
+                    launchSettings.RobloxLaunchArgs,
+                    RobloxLauncher.ParseTargetFromUri(launchSettings.RobloxLaunchArgs),
+                    DateTimeOffset.UtcNow,
+                    execution.ProcessId,
+                    execution.ErrorMessage);
             }
+            else
+            {
+                await using var session = _services.GlobalSettingsGuard == null
+                    ? null
+                    : await _services.GlobalSettingsGuard.BeginLaunchSessionAsync(cts.Token);
+                var execution = await orchestrator.LaunchCoordinator.LaunchAsync(launchRequest, cts.Token);
+                result = execution.LaunchResult ?? new LaunchResult(
+                    execution.Success,
+                    launchSettings.RobloxLaunchArgs,
+                    RobloxLauncher.ParseTargetFromUri(launchSettings.RobloxLaunchArgs),
+                    DateTimeOffset.UtcNow,
+                    execution.ProcessId,
+                    execution.ErrorMessage);
+            }
+            dialog?.CloseBootstrapper();
 
             try
             {
-                var progress = dialog?.ViewModel;
-                void UpdateStatus(string msg)
-                {
-                    if (dialog == null) return;
-                    Dispatcher.InvokeAsync(() => dialog.Message = msg);
-                }
-
-                var result = await orchestrator.LaunchWithProgressAsync(launchSettings, progress, UpdateStatus, cts.Token);
-                dialog?.CloseBootstrapper();
-
-                try
-                {
-                    _services.InstallerService.EnsureProtocolsPreserved();
-                    _mainWindow?.ViewModel.AccountManagement.RefreshProtocolStatus();
-                }
-                catch { }
-
-                if (!result.Success && !launchSettings.QuietFlag.Active)
-                {
-                    FluentDialogService.ShowWarning(
-                        LocalizationService.Instance.GetString("Str_Dialog_LaunchErrorTitle"),
-                        result.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback"));
-                }
+                _services.InstallerService.EnsureProtocolsPreserved();
+                _mainWindow?.ViewModel.AccountManagement.RefreshProtocolStatus();
             }
-            catch (OperationCanceledException)
-            {
-                dialog?.CloseBootstrapper();
-                Logger.InfoStatic("App", "Launch cancelled by user.");
-            }
-            catch (Exception ex)
-            {
-                dialog?.CloseBootstrapper();
-                Logger.ExceptionStatic("App", ex);
-                if (!launchSettings.QuietFlag.Active)
-                {
-                    FluentDialogService.ShowError(
-                        LocalizationService.Instance.GetString("Str_Dialog_ErrorTitle"),
-                        ex.Message);
-                }
-            }
+            catch { }
 
-            if (!settingsManager.Prop.MultiInstanceEnabled &&
-                !settingsManager.Prop.MinimizeToTray &&
-                (_mainWindow == null || !_mainWindow.IsVisible) &&
-                orchestrator.ProcessSupervisor.GetRunningRobloxPids().Count == 0)
+            if (!result.Success && !launchSettings.QuietFlag.Active)
             {
-                ShutdownApp(0);
+                FluentDialogService.ShowWarning(
+                    LocalizationService.Instance.GetString("Str_Dialog_LaunchErrorTitle"),
+                    result.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback"));
             }
         }
-        finally
+        catch (OperationCanceledException)
         {
-            Interlocked.Exchange(ref _isTrayLaunching, 0);
+            dialog?.CloseBootstrapper();
+            Logger.InfoStatic("App", "Launch cancelled by user.");
+        }
+        catch (Exception ex)
+        {
+            dialog?.CloseBootstrapper();
+            Logger.ExceptionStatic("App", ex);
+            if (!launchSettings.QuietFlag.Active)
+            {
+                FluentDialogService.ShowError(
+                    LocalizationService.Instance.GetString("Str_Dialog_ErrorTitle"),
+                    ex.Message);
+            }
+        }
+
+        if (!settingsManager.Prop.MultiInstanceEnabled &&
+            !settingsManager.Prop.MinimizeToTray &&
+            (_mainWindow == null || !_mainWindow.IsVisible) &&
+            orchestrator.ProcessSupervisor.GetRunningRobloxPids().Count == 0)
+        {
+            ShutdownApp(0);
         }
     }
 
@@ -928,7 +1362,7 @@ public partial class App : Application
 
             if (data == null || data.ProcessId <= 0) return;
 
-            using var scope = AppServiceConfiguration.CreateDedicatedWatcherScope(data, _services.SettingsManager.Prop);
+            using var scope = AppServiceConfiguration.CreateDedicatedWatcherScope(data, _services.SettingsManager.Prop, _services);
             scope.WindowManipulation?.StartHook();
             await scope.Session.RunAsync();
         }
@@ -1001,6 +1435,8 @@ public partial class App : Application
         if (_isShuttingDown) return;
         _isShuttingDown = true;
 
+        try { _commandWindow?.Close(); } catch { }
+        try { _hudWindow?.ForceClose(); } catch { }
         _mainWindow?.ForceClose();
         _services?.Dispose();
         Shutdown(exitCode);

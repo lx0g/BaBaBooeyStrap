@@ -2,6 +2,7 @@ using System.Security;
 using System.Security.Cryptography;
 using System.Xml.Linq;
 using BaBaBooeyStrap.Bootstrapper.Deployment;
+using BaBaBooeyStrap.Core.Storage;
 
 namespace BaBaBooeyStrap.Bootstrapper.Mods;
 
@@ -73,7 +74,9 @@ public class ModOverlayEngine : IModOverlayEngine
         Func<string, string, Task<PackageFileRestoreOutcome>>? packageFileRestorerWithOutcome,
         bool excludeClientSettings = false,
         string robloxDomain = "www.roblox.com",
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? packOverlayFolder = null,
+        IEnumerable<int>? activeRobloxPids = null)
     {
         return ApplyModificationsCoreAsync(
             modificationsFolder,
@@ -83,8 +86,22 @@ public class ModOverlayEngine : IModOverlayEngine
             packageFileRestorerWithOutcome,
             excludeClientSettings,
             robloxDomain,
-            ct);
+            ct,
+            packOverlayFolder,
+            activeRobloxPids);
     }
+
+    private sealed record PlannedWrite(
+        string RelativePath,
+        string NormalizedRelativePath,
+        FileInfo SourceFile,
+        string DestinationPath,
+        bool DestinationExists);
+
+    private sealed record PlannedRemoval(
+        string NormalizedRelativePath,
+        string RelativeNativePath,
+        string TargetFile);
 
     private async Task<ModApplyResult> ApplyModificationsCoreAsync(
         string modificationsFolder,
@@ -94,12 +111,20 @@ public class ModOverlayEngine : IModOverlayEngine
         Func<string, string, Task<PackageFileRestoreOutcome>>? packageFileRestorerWithOutcome,
         bool excludeClientSettings,
         string robloxDomain,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? packOverlayFolder = null,
+        IEnumerable<int>? activeRobloxPids = null)
     {
+        string? normalizedPackOverlay = string.IsNullOrWhiteSpace(packOverlayFolder)
+            ? null
+            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(packOverlayFolder));
+        using var packLock = normalizedPackOverlay == null ? null :
+            await CrossProcessFileLock.AcquireAsync(normalizedPackOverlay, ct: ct).ConfigureAwait(false);
         bool hasModificationsDir = !string.IsNullOrWhiteSpace(modificationsFolder) && Directory.Exists(modificationsFolder);
+        bool hasPackDir = normalizedPackOverlay != null && Directory.Exists(normalizedPackOverlay);
         bool hasPreviousManifest = previousManifest != null && previousManifest.Count > 0;
 
-        if (!hasModificationsDir && (!hasPreviousManifest || !Directory.Exists(versionFolder)))
+        if (!hasModificationsDir && !hasPackDir && (!hasPreviousManifest || !Directory.Exists(versionFolder)))
         {
             return new ModApplyResult(true, 0, 0, Array.Empty<string>(), null);
         }
@@ -110,12 +135,12 @@ public class ModOverlayEngine : IModOverlayEngine
         string fullVersionDir = Path.GetFullPath(versionFolder);
 
         if (HasReparsePointInPath(fullVersionDir) ||
-            (!string.IsNullOrEmpty(fullModificationsDir) && HasReparsePointInPath(fullModificationsDir)))
+            (!string.IsNullOrEmpty(fullModificationsDir) && HasReparsePointInPath(fullModificationsDir)) ||
+            (hasPackDir && HasReparsePointInPath(normalizedPackOverlay!)))
         {
             return new ModApplyResult(false, 0, 0, Array.Empty<string>(), "Refused mod overlay on reparse point / symlink path.");
         }
 
-        Directory.CreateDirectory(fullVersionDir);
         var currentManifestedFiles = new List<string>();
         int appliedCount = 0;
         int restoredCount = 0;
@@ -126,27 +151,38 @@ public class ModOverlayEngine : IModOverlayEngine
 
         try
         {
-            if (hasModificationsDir)
+            var plannedWrites = new List<PlannedWrite>();
+            var unchangedManifestedFiles = new List<string>();
+
+            if (hasModificationsDir || hasPackDir)
             {
-                var modDir = new DirectoryInfo(fullModificationsDir);
                 var enumOptions = new EnumerationOptions
                 {
                     RecurseSubdirectories = true,
                     AttributesToSkip = FileAttributes.ReparsePoint
                 };
-                var files = modDir.GetFiles("*", enumOptions);
+                var files = new Dictionary<string, FileInfo>(StringComparer.OrdinalIgnoreCase);
+                foreach (var root in new[] { fullModificationsDir, normalizedPackOverlay })
+                {
+                    if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
+                    ModPackService.RequirePlainPath(root);
+                    foreach (var source in new DirectoryInfo(root).EnumerateFiles("*", enumOptions))
+                    {
+                        var rel = Path.GetRelativePath(root, source.FullName);
+                        if (string.Equals(root, normalizedPackOverlay, StringComparison.OrdinalIgnoreCase) &&
+                            !ModPackService.IsAsset(rel))
+                        {
+                            continue;
+                        }
+                        files[rel] = source;
+                    }
+                }
 
-                foreach (var file in files)
+                foreach (var (relativePath, file) in files)
                 {
                     ct.ThrowIfCancellationRequested();
 
-                    if (file.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
-                        HasReparsePointAncestor(fullModificationsDir, file.FullName))
-                    {
-                        continue;
-                    }
-
-                    string relativePath = Path.GetRelativePath(fullModificationsDir, file.FullName);
+                    ModPackService.RequirePlainPath(file.FullName);
                     string normalizedRel = relativePath.Replace('\\', '/');
 
                     // 0. Exclude internal mod backup cache and (optionally) ClientSettings owned by FastFlagManager
@@ -187,23 +223,13 @@ public class ModOverlayEngine : IModOverlayEngine
                         continue;
                     }
 
-                    string? destDir = Path.GetDirectoryName(destinationPath);
-                    if (!string.IsNullOrEmpty(destDir))
-                    {
-                        Directory.CreateDirectory(destDir);
-                    }
-
-                    // 4. Assert ReadOnly attribute removed before copying (and refuse reparse point targets)
-                    if (File.Exists(destinationPath))
+                    bool destExists = File.Exists(destinationPath);
+                    if (destExists)
                     {
                         var attr = File.GetAttributes(destinationPath);
                         if (attr.HasFlag(FileAttributes.ReparsePoint))
                         {
                             continue;
-                        }
-                        if (attr.HasFlag(FileAttributes.ReadOnly))
-                        {
-                            File.SetAttributes(destinationPath, attr & ~FileAttributes.ReadOnly);
                         }
 
                         // 5. MD5 check to skip identical redundant writes (null never matches null)
@@ -211,31 +237,25 @@ public class ModOverlayEngine : IModOverlayEngine
                         string? dstHash = ComputeFileMd5(destinationPath);
                         if (srcHash != null && srcHash == dstHash)
                         {
-                            currentManifestedFiles.Add(normalizedRel);
+                            unchangedManifestedFiles.Add(normalizedRel);
                             continue;
-                        }
-
-                        // Backup original file before overwriting if not already manifested by a previous mod run
-                        if ((previousSet == null || !previousSet.Contains(normalizedRel)) &&
-                            !normalizedRel.Equals("AppSettings.xml", StringComparison.OrdinalIgnoreCase))
-                        {
-                            TryBackupOriginalFile(fullModificationsDir, versionFolderKey, relativePath, destinationPath);
                         }
                     }
 
-                    file.CopyTo(destinationPath, overwrite: true);
-                    currentManifestedFiles.Add(normalizedRel);
-                    appliedCount++;
+                    plannedWrites.Add(new PlannedWrite(relativePath, normalizedRel, file, destinationPath, destExists));
                 }
             }
 
-            // 6. Generate default AppSettings.xml in version directory
-            EnsureAppSettingsXml(fullVersionDir, robloxDomain);
-
-            // 7. Mod Manifest Reconciliation: detect deleted mods
+            var plannedRemovals = new List<PlannedRemoval>();
             if (hasPreviousManifest)
             {
-                var removedFiles = previousManifest!.Except(currentManifestedFiles, StringComparer.OrdinalIgnoreCase).ToList();
+                var projectedManifest = new HashSet<string>(unchangedManifestedFiles, StringComparer.OrdinalIgnoreCase);
+                foreach (var w in plannedWrites)
+                {
+                    projectedManifest.Add(w.NormalizedRelativePath);
+                }
+
+                var removedFiles = previousManifest!.Except(projectedManifest, StringComparer.OrdinalIgnoreCase).ToList();
                 foreach (string removed in removedFiles)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -253,40 +273,182 @@ public class ModOverlayEngine : IModOverlayEngine
                         continue;
                     }
 
-                    if (!string.IsNullOrEmpty(fullModificationsDir) &&
-                        TryRestoreFromBackup(fullModificationsDir, versionFolderKey, relNative, targetFile))
+                    plannedRemovals.Add(new PlannedRemoval(removed, relNative, targetFile));
+                }
+            }
+
+            string appSettingsPath = Path.Combine(fullVersionDir, "AppSettings.xml");
+            bool needsAppSettingsWrite = NeedsAppSettingsXmlWrite(appSettingsPath, robloxDomain);
+            bool hasPendingMutations = plannedWrites.Count > 0 || plannedRemovals.Count > 0 || needsAppSettingsWrite;
+
+            if (hasPendingMutations && activeRobloxPids != null && activeRobloxPids.Any(pid => pid > 0))
+            {
+                return new ModApplyResult(
+                    false,
+                    0,
+                    0,
+                    Array.Empty<string>(),
+                    "Cannot modify or restore mod files while Roblox is running. Close running Roblox instances first.");
+            }
+
+            // Pre-check exclusive lock availability on ALL target files slated for mutation before touching anything
+            foreach (var write in plannedWrites)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (write.DestinationExists && !TryProbeExclusiveAccess(write.DestinationPath))
+                {
+                    return new ModApplyResult(
+                        false,
+                        0,
+                        0,
+                        Array.Empty<string>(),
+                        $"Cannot apply modifications because target file is locked by another process: {write.NormalizedRelativePath}");
+                }
+            }
+
+            if (needsAppSettingsWrite && File.Exists(appSettingsPath) && !TryProbeExclusiveAccess(appSettingsPath))
+            {
+                return new ModApplyResult(
+                    false,
+                    0,
+                    0,
+                    Array.Empty<string>(),
+                    "Cannot apply modifications because target file is locked by another process: AppSettings.xml");
+            }
+
+            foreach (var removal in plannedRemovals)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (File.Exists(removal.TargetFile) &&
+                    !File.GetAttributes(removal.TargetFile).HasFlag(FileAttributes.ReparsePoint) &&
+                    !TryProbeExclusiveAccess(removal.TargetFile))
+                {
+                    return new ModApplyResult(
+                        false,
+                        0,
+                        0,
+                        Array.Empty<string>(),
+                        $"Cannot apply modifications because target file is locked by another process: {removal.NormalizedRelativePath}");
+                }
+            }
+
+            // All pre-checks succeeded: apply mutations
+            Directory.CreateDirectory(fullVersionDir);
+            currentManifestedFiles.AddRange(unchangedManifestedFiles);
+
+            foreach (var write in plannedWrites)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                string? destDir = Path.GetDirectoryName(write.DestinationPath);
+                if (!string.IsNullOrEmpty(destDir))
+                {
+                    Directory.CreateDirectory(destDir);
+                }
+
+                if (File.Exists(write.DestinationPath))
+                {
+                    var attr = File.GetAttributes(write.DestinationPath);
+                    if (attr.HasFlag(FileAttributes.ReparsePoint))
                     {
-                        restoredCount++;
                         continue;
                     }
-
-                    bool belongsToPackage = TryMapToPackage(removed, out string? packageName, out string? packageRelativeFile);
-                    if (belongsToPackage && packageFileRestorerWithOutcome != null && packageName != null && packageRelativeFile != null)
+                    if (attr.HasFlag(FileAttributes.ReadOnly))
                     {
-                        var outcome = await packageFileRestorerWithOutcome(packageName, packageRelativeFile).ConfigureAwait(false);
-                        if (outcome == PackageFileRestoreOutcome.Restored)
-                        {
-                            restoredCount++;
-                        }
-                        else if (outcome == PackageFileRestoreOutcome.NotInPackage && !IsProtectedCoreRootFile(removed))
-                        {
-                            if (DeleteTargetFileIfExists(targetFile))
-                            {
-                                restoredCount++;
-                            }
-                        }
+                        File.SetAttributes(write.DestinationPath, attr & ~FileAttributes.ReadOnly);
                     }
-                    else if (belongsToPackage && packageFileRestorer != null && packageName != null && packageRelativeFile != null)
+
+                    // Backup original file before overwriting if not already manifested by a previous mod run
+                    if ((previousSet == null || !previousSet.Contains(write.NormalizedRelativePath)) &&
+                        !write.NormalizedRelativePath.Equals("AppSettings.xml", StringComparison.OrdinalIgnoreCase))
                     {
-                        await packageFileRestorer(packageName, packageRelativeFile).ConfigureAwait(false);
+                        TryBackupOriginalFile(fullModificationsDir, versionFolderKey, write.RelativePath, write.DestinationPath);
+                    }
+                }
+
+                write.SourceFile.CopyTo(write.DestinationPath, overwrite: true);
+                currentManifestedFiles.Add(write.NormalizedRelativePath);
+                appliedCount++;
+            }
+
+            // 6. Generate default AppSettings.xml in version directory when needed
+            if (needsAppSettingsWrite)
+            {
+                EnsureAppSettingsXml(fullVersionDir, robloxDomain);
+            }
+
+            // 7. Mod Manifest Reconciliation: detect deleted mods
+            foreach (var removal in plannedRemovals)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                if (!string.IsNullOrEmpty(fullModificationsDir) &&
+                    TryRestoreFromBackup(fullModificationsDir, versionFolderKey, removal.RelativeNativePath, removal.TargetFile))
+                {
+                    restoredCount++;
+                    continue;
+                }
+
+                var candidates = GetCandidatePackages(removal.NormalizedRelativePath);
+                if (candidates.Count > 0 && packageFileRestorerWithOutcome != null)
+                {
+                    PackageFileRestoreOutcome outcome = PackageFileRestoreOutcome.NotInPackage;
+                    bool unavailable = false;
+                    foreach (var (pkg, pkgRel) in candidates)
+                    {
+                        outcome = await packageFileRestorerWithOutcome(pkg, pkgRel).ConfigureAwait(false);
+                        if (outcome == PackageFileRestoreOutcome.Restored) break;
+                        unavailable |= outcome == PackageFileRestoreOutcome.CacheUnavailable;
+                    }
+                    if (outcome != PackageFileRestoreOutcome.Restored && unavailable)
+                        outcome = PackageFileRestoreOutcome.CacheUnavailable;
+
+                    if (outcome == PackageFileRestoreOutcome.Restored)
+                    {
                         restoredCount++;
                     }
-                    else if (!IsProtectedCoreRootFile(removed))
+                    else if (outcome == PackageFileRestoreOutcome.CacheUnavailable)
                     {
-                        if (DeleteTargetFileIfExists(targetFile))
+                        currentManifestedFiles.Add(removal.NormalizedRelativePath);
+                    }
+                    else if (outcome == PackageFileRestoreOutcome.NotInPackage && !IsProtectedCoreRootFile(removal.NormalizedRelativePath))
+                    {
+                        if (DeleteTargetFileIfExists(removal.TargetFile))
                         {
                             restoredCount++;
                         }
+                    }
+                }
+                else if (candidates.Count > 0 && packageFileRestorer != null)
+                {
+                    bool existedBefore = File.Exists(removal.TargetFile);
+                    string? hashBefore = existedBefore ? ComputeFileMd5(removal.TargetFile) : null;
+                    DateTime? writeBefore = existedBefore ? File.GetLastWriteTimeUtc(removal.TargetFile) : null;
+                    bool restored = false;
+
+                    foreach (var (pkg, pkgRel) in candidates)
+                    {
+                        await packageFileRestorer(pkg, pkgRel).ConfigureAwait(false);
+                        bool existsNow = File.Exists(removal.TargetFile);
+                        if ((!existedBefore && existsNow) ||
+                            (existsNow && (ComputeFileMd5(removal.TargetFile) != hashBefore ||
+                                           File.GetLastWriteTimeUtc(removal.TargetFile) != writeBefore)))
+                        {
+                            restored = true;
+                            break;
+                        }
+                    }
+
+                    if (restored)
+                    {
+                        restoredCount++;
+                    }
+                }
+                else if (!IsProtectedCoreRootFile(removal.NormalizedRelativePath))
+                {
+                    if (DeleteTargetFileIfExists(removal.TargetFile))
+                    {
+                        restoredCount++;
                     }
                 }
             }
@@ -316,6 +478,7 @@ public class ModOverlayEngine : IModOverlayEngine
         string relativePath,
         string originalTargetFile)
     {
+        if (string.IsNullOrWhiteSpace(modificationsFolder)) return;
         try
         {
             string backupRoot = Path.Combine(modificationsFolder, BackupsFolderName, versionFolderKey);
@@ -324,6 +487,7 @@ public class ModOverlayEngine : IModOverlayEngine
             {
                 return;
             }
+            ModPackService.RequirePlainPath(backupPath);
 
             string? backupDir = Path.GetDirectoryName(backupPath);
             if (!string.IsNullOrEmpty(backupDir))
@@ -354,10 +518,7 @@ public class ModOverlayEngine : IModOverlayEngine
                 return false;
             }
 
-            if (File.GetAttributes(backupPath).HasFlag(FileAttributes.ReparsePoint))
-            {
-                return false;
-            }
+            ModPackService.RequirePlainPath(backupPath);
 
             string? targetDir = Path.GetDirectoryName(targetFile);
             if (!string.IsNullOrEmpty(targetDir))
@@ -541,6 +702,52 @@ public class ModOverlayEngine : IModOverlayEngine
 
     public static void EnsureAppSettingsXml(string versionFolder, string robloxDomain = "www.roblox.com")
     {
+        byte[] expectedBytes = BuildAppSettingsBytes(robloxDomain);
+        string appSettingsPath = Path.Combine(versionFolder, "AppSettings.xml");
+
+        if (File.Exists(appSettingsPath))
+        {
+            var attrs = File.GetAttributes(appSettingsPath);
+            if (attrs.HasFlag(FileAttributes.ReadOnly))
+            {
+                File.SetAttributes(appSettingsPath, attrs & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        string tempPath = $"{appSettingsPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllBytes(tempPath, expectedBytes);
+            File.Move(tempPath, appSettingsPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            throw;
+        }
+    }
+
+    private static bool NeedsAppSettingsXmlWrite(string appSettingsPath, string robloxDomain)
+    {
+        if (!File.Exists(appSettingsPath)) return true;
+        try
+        {
+            byte[] expected = BuildAppSettingsBytes(robloxDomain);
+            byte[] actual = File.ReadAllBytes(appSettingsPath);
+            return !actual.AsSpan().SequenceEqual(expected);
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private static byte[] BuildAppSettingsBytes(string robloxDomain)
+    {
         string domain = (robloxDomain ?? string.Empty).Trim();
         if (domain.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             domain = domain["https://".Length..];
@@ -556,32 +763,32 @@ public class ModOverlayEngine : IModOverlayEngine
             domain = "www.roblox.com";
         }
 
-        string appSettingsPath = Path.Combine(versionFolder, "AppSettings.xml");
         var doc = new XDocument(
             new XDeclaration("1.0", "UTF-8", null),
             new XElement("Settings",
                 new XElement("ContentFolder", "content"),
                 new XElement("BaseUrl", $"http://{domain}")));
 
-        if (File.Exists(appSettingsPath))
-        {
-            var attrs = File.GetAttributes(appSettingsPath);
-            if (attrs.HasFlag(FileAttributes.ReadOnly))
-            {
-                File.SetAttributes(appSettingsPath, attrs & ~FileAttributes.ReadOnly);
-            }
-        }
+        using var ms = new MemoryStream();
+        doc.Save(ms);
+        return ms.ToArray();
+    }
 
-        string tempPath = $"{appSettingsPath}.{Guid.NewGuid():N}.tmp";
+    private static bool TryProbeExclusiveAccess(string path)
+    {
+        if (!File.Exists(path)) return true;
         try
         {
-            doc.Save(tempPath);
-            File.Move(tempPath, appSettingsPath, overwrite: true);
+            using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            return true;
         }
-        catch
+        catch (IOException)
         {
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
-            throw;
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -681,22 +888,55 @@ public class ModOverlayEngine : IModOverlayEngine
 
     public static bool TryMapToPackage(string relativePath, out string? packageName, out string? relativeSubpath)
     {
-        string norm = relativePath.Replace('/', '\\');
         packageName = null;
         relativeSubpath = null;
+        if (string.IsNullOrWhiteSpace(relativePath)) return false;
+        if (relativePath.Contains(':') || relativePath.Contains("..", StringComparison.Ordinal)) return false;
 
-        foreach (var (pkg, prefix) in PackageExtractor.PackageDirectoryMap)
+        string norm = relativePath.Replace('/', '\\').TrimStart('\\');
+        if (norm.Length == 0 || Path.IsPathRooted(norm)) return false;
+
+        foreach (var (pkg, prefix) in PackageExtractor.PackageDirectoryMap
+            .Where(kv => !string.IsNullOrEmpty(kv.Value))
+            .OrderByDescending(kv => kv.Value.Length))
         {
-            if (string.IsNullOrEmpty(prefix)) continue;
-
             if (norm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             {
+                string sub = norm.Substring(prefix.Length).TrimStart('\\');
+                if (sub.Length == 0) return false;
                 packageName = pkg;
-                relativeSubpath = norm.Substring(prefix.Length);
+                relativeSubpath = sub;
                 return true;
             }
         }
 
-        return false;
+        packageName = "RobloxApp.zip";
+        relativeSubpath = norm;
+        return true;
+    }
+
+    public static IReadOnlyList<(string PackageName, string RelativeSubpath)> GetCandidatePackages(string relativePath)
+    {
+        if (!TryMapToPackage(relativePath, out string? primaryPkg, out string? sub) ||
+            primaryPkg == null || sub == null)
+        {
+            return Array.Empty<(string, string)>();
+        }
+
+        if (PackageExtractor.PackageDirectoryMap.TryGetValue(primaryPkg, out string? prefix) &&
+            prefix.Length > 0)
+        {
+            return [(primaryPkg, sub)];
+        }
+
+        var candidates = new List<(string PackageName, string RelativeSubpath)> { (primaryPkg, sub) };
+        foreach (var (pkg, pkgPrefix) in PackageExtractor.PackageDirectoryMap)
+        {
+            if (pkgPrefix.Length == 0 && !string.Equals(pkg, primaryPkg, StringComparison.OrdinalIgnoreCase))
+            {
+                candidates.Add((pkg, sub));
+            }
+        }
+        return candidates;
     }
 }

@@ -1,15 +1,26 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Windows;
 using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.App.Services.Pipeline;
 using BaBaBooeyStrap.App.ViewModels;
 using BaBaBooeyStrap.App.Views;
+using BaBaBooeyStrap.Bootstrapper.Deployment;
+using BaBaBooeyStrap.Bootstrapper.Deployment.Abstractions;
+using BaBaBooeyStrap.Bootstrapper.FastFlags;
+using BaBaBooeyStrap.Bootstrapper.Mods;
+using BaBaBooeyStrap.Bootstrapper.Profiles;
 using BaBaBooeyStrap.Bootstrapper.Settings;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
+using BaBaBooeyStrap.Core.Networking;
+using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.Integrations.Companion;
 using BaBaBooeyStrap.Integrations.Discord;
+using BaBaBooeyStrap.Integrations.Matchmaking;
 using BaBaBooeyStrap.Integrations.Watcher;
 using BaBaBooeyStrap.Integrations.Window;
 
@@ -28,7 +39,7 @@ public static class AppServiceConfiguration
 
         IPaths resolvedPaths = paths ?? Paths.Current;
 
-        var settingsManager = new JsonManager<Settings>(resolvedPaths.SettingsFile);
+        var settingsManager = new SettingsStore(resolvedPaths.SettingsFile);
         settingsManager.Load(alertFailure: false);
         if (string.Equals(
             settingsManager.Prop.MultiInstanceWindowTitleTemplate?.Trim(),
@@ -50,13 +61,19 @@ public static class AppServiceConfiguration
         var installerService = new InstallerService(resolvedPaths, stateManager);
         var globalSettingsManager = new GlobalSettingsManager(resolvedPaths.RobloxGlobalSettings);
         var globalSettingsGuard = new GlobalSettingsGuard(globalSettingsManager, resolvedPaths.Base, logger: Logger.Current);
-        var httpHandler = new SocketsHttpHandler
-        {
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
-        };
-        var httpClient = new HttpClient(httpHandler, disposeHandler: true) { Timeout = TimeSpan.FromMinutes(10) };
-        var appUpdateService = new AppUpdateService(resolvedPaths, httpClient, Logger.Current);
+        var httpClientFactory = new AppHttpClientFactory();
+        FlagImageService.ConfigureHttpClientFactory(httpClientFactory);
+        var httpClient = httpClientFactory.CreateClient(AppHttpClientNames.Download);
+        var authService = new RobloxAuthService(httpClientFactory);
+        var mirrorSelector = new CdnMirrorSelector(httpClientFactory);
+        var appUpdateService = new AppUpdateService(resolvedPaths, httpClientFactory, Logger.Current);
+        var prefetchService = new BackgroundPrefetchService(
+            resolvedPaths,
+            settingsManager,
+            robloxStateManager,
+            httpClient,
+            mirrorSelector,
+            logger: Logger.Current);
         var windowInterop = new Win32WindowInterop();
         var monitorProvider = new Win32MonitorProvider();
         var runningInstanceTracker = new RunningInstanceTracker(
@@ -67,6 +84,20 @@ public static class AppServiceConfiguration
             logger: Logger.Current);
         var windowFocusHelper = new WindowFocusHelper(windowInterop);
         var windowTilingService = new WindowTilingService(windowInterop, monitorProvider);
+        var wasapiAudioController = new WasapiAudioController();
+        var processErgonomicsService = new ProcessErgonomicsService();
+        var fastFlagManager = new FastFlagManager(resolvedPaths.GetClientSettingsPath());
+        var fastFlagInspector = new FastFlagInspectorService(fastFlagManager, Path.Combine(resolvedPaths.Base, "FlagSnapshots"));
+        var modPackService = new ModPackService(
+            Path.Combine(resolvedPaths.Base, "ModPacks"),
+            Path.Combine(resolvedPaths.Base, "PackOverlay"),
+            () => settingsManager.Prop.SelectedSoundPack);
+        var experienceProfileService = new ExperienceProfileService(
+            () => settingsManager.Prop,
+            resolvedPaths.GetClientSettingsPath(),
+            globalSettingsManager,
+            resolvedPaths.Base);
+        var roValraService = new RoValraService(httpClientFactory, new SystemPingProbe(), Logger.Current);
 
         return new AppServices(
             resolvedPaths,
@@ -79,12 +110,23 @@ public static class AppServiceConfiguration
             globalSettingsManager,
             httpClient)
         {
+            HttpClientFactory = httpClientFactory,
+            AuthService = authService,
+            CdnMirrorSelector = mirrorSelector,
+            BackgroundPrefetchService = prefetchService,
             AppUpdateService = appUpdateService,
             GlobalSettingsGuard = globalSettingsGuard,
             MonitorProvider = monitorProvider,
             RunningInstanceTracker = runningInstanceTracker,
             WindowFocusHelper = windowFocusHelper,
-            WindowTilingService = windowTilingService
+            WindowTilingService = windowTilingService,
+            WasapiAudioController = wasapiAudioController,
+            ProcessErgonomicsService = processErgonomicsService,
+            FastFlagManager = fastFlagManager,
+            FastFlagInspectorService = fastFlagInspector,
+            ModPackService = modPackService,
+            ExperienceProfileService = experienceProfileService,
+            RoValraService = roValraService
         };
     }
 
@@ -96,7 +138,8 @@ public static class AppServiceConfiguration
         IJsonManager<State> stateManager,
         IJsonManager<RobloxState> robloxStateManager,
         HttpClient httpClient,
-        ILogger logger)
+        ILogger logger,
+        ICdnMirrorSelector? mirrorSelector = null)
     {
         ArgumentNullException.ThrowIfNull(paths);
         ArgumentNullException.ThrowIfNull(settingsManager);
@@ -107,7 +150,7 @@ public static class AppServiceConfiguration
 
         return
         [
-            new VersionCheckStep(paths, settingsManager, stateManager, robloxStateManager, httpClient, logger),
+            new VersionCheckStep(paths, settingsManager, stateManager, robloxStateManager, httpClient, logger, mirrorSelector),
             new PackageDeploymentStep(paths, stateManager, robloxStateManager, httpClient, logger),
             new ModsApplicationStep(paths, robloxStateManager, logger),
             new PreLaunchCleanupStep(paths, logger)
@@ -125,20 +168,49 @@ public static class AppServiceConfiguration
             services.StateManager,
             services.RobloxStateManager,
             services.HttpClient,
-            logger);
+            logger,
+            services.CdnMirrorSelector);
 
         var orchestrator = new BootstrapperOrchestrator(
             services.Paths,
             services.SettingsManager,
             services.StateManager,
             services.RobloxStateManager,
+            authService: services.AuthService,
             logger: logger,
+            roValraService: services.RoValraService ?? (services.HttpClientFactory != null
+                ? new RoValraService(services.HttpClientFactory, new SystemPingProbe(), logger)
+                : null),
             pipelineSteps: pipeline,
             httpClient: services.HttpClient,
-            runningInstanceTracker: services.RunningInstanceTracker);
+            runningInstanceTracker: services.RunningInstanceTracker,
+            channelChangePromptAsync: PromptChannelChangeAsync,
+            history: services.History,
+            httpClientFactory: services.HttpClientFactory);
 
         services.Orchestrator = orchestrator;
         return orchestrator;
+    }
+
+    private static Task<ChannelChangeDecision> PromptChannelChangeAsync(ChannelChangePromptRequest request, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested || Application.Current?.Dispatcher == null)
+        {
+            return Task.FromResult(ChannelChangeDecision.KeepCurrentAndIgnore);
+        }
+
+        string title = LocalizationService.Instance.GetString("Str_Bootstrapper_ChannelPromptTitle");
+        if (string.IsNullOrWhiteSpace(title) || title == "Str_Bootstrapper_ChannelPromptTitle")
+        {
+            title = "Roblox Channel Notice";
+        }
+
+        string message = request.IsChannelRestrictedFallback
+            ? $"Channel '{request.CurrentChannel}' is restricted or unavailable. Switch to '{request.TargetChannel}'?"
+            : $"Switch Roblox channel from '{request.CurrentChannel}' to '{request.TargetChannel}'?";
+
+        bool confirmed = FluentDialogService.ShowConfirm(title, message);
+        return Task.FromResult(confirmed ? ChannelChangeDecision.SwitchToChannel : ChannelChangeDecision.KeepCurrentAndIgnore);
     }
 
     public static NotifyIconWrapper CreateNotifyIconWrapper(
@@ -237,10 +309,29 @@ public static class AppServiceConfiguration
             settingsManager: services.SettingsManager,
             appUpdateService: services.AppUpdateService,
             globalSettingsGuard: services.GlobalSettingsGuard,
-            switcherCoordinator: services.WindowSwitcherCoordinator);
+            switcherCoordinator: services.WindowSwitcherCoordinator,
+            authService: services.AuthService,
+            mirrorSelector: services.CdnMirrorSelector,
+            launchCoordinator: orchestrator.LaunchCoordinator,
+            fastFlagManager: services.FastFlagManager,
+            fastFlagInspector: services.FastFlagInspectorService,
+            modPackService: services.ModPackService,
+            experienceProfileService: services.ExperienceProfileService,
+            companionHud: services.Hud,
+            sessionTimerService: services.Timers,
+            sessionHistoryStore: services.History,
+            roValraService: services.RoValraService ?? orchestrator.Matchmaking,
+            wasapiAudioController: services.WasapiAudioController,
+            processErgonomicsService: services.ProcessErgonomicsService,
+            windowTilingService: services.WindowTilingService,
+            logger: Logger.Current);
     }
 
-    public static MainWindow CreateMainWindow(AppServices services, Action onLaunchRequested)
+    public static MainWindow CreateMainWindow(
+        AppServices services,
+        Action onLaunchRequested,
+        Func<bool>? needsOnboardingProvider = null,
+        Action<string, string, int?, long?, string?>? onCompleteOnboarding = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(onLaunchRequested);
@@ -251,16 +342,26 @@ public static class AppServiceConfiguration
             services.SettingsManager,
             services.StateManager,
             services.TrayWrapper,
-            onLaunchRequested: onLaunchRequested);
+            onLaunchRequested: onLaunchRequested,
+            paths: services.Paths,
+            needsOnboardingProvider: needsOnboardingProvider,
+            onCompleteOnboarding: onCompleteOnboarding,
+            services: services);
     }
 
-    public static DedicatedWatcherScope CreateDedicatedWatcherScope(WatcherData data, Settings settings)
+    public static DedicatedWatcherScope CreateDedicatedWatcherScope(WatcherData data, Settings settings, AppServices? services = null)
     {
         ArgumentNullException.ThrowIfNull(data);
         ArgumentNullException.ThrowIfNull(settings);
 
-        var watcher = new ActivityWatcher();
-        var discord = settings.UseDiscordRichPresence ? new DiscordRpcService() : null;
+        var processMonitor = new ProcessLifecycleMonitor();
+        var watcher = new ActivityWatcher(options: new ActivityWatcherOptions
+        {
+            ProcessId = data.ProcessId,
+            ProcessStartedUtc = processMonitor.TryGetProcessStartTimeUtc(data.ProcessId, out var start) ? start : null,
+            LockToFirstSelectedLogFile = true
+        });
+        var discord = settings.UseDiscordRichPresence ? new DiscordRpcService(new DiscordRpcOptions { ClientId = settings.DiscordClientId }) : null;
         var windowManip = settings.EnableWindowManipulation
             ? new WindowManipulationService(new Win32WindowInterop(), new WindowManipulationOptions
             {
@@ -273,7 +374,8 @@ public static class AppServiceConfiguration
             })
             : null;
 
-        var session = new WatcherSession(data, watcher, new ProcessLifecycleMonitor(), discord, windowManip);
+        var session = new WatcherSession(data, watcher, processMonitor, discord, windowManip,
+            historyStore: services?.History, authService: services?.AuthService, matchmaking: services?.Orchestrator?.Matchmaking);
         return new DedicatedWatcherScope(watcher, discord, windowManip, session);
     }
 }

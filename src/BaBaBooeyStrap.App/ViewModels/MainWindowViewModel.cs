@@ -1,14 +1,29 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.IO;
+using System.Windows.Input;
 using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.App.ViewModels.Sections;
+using BaBaBooeyStrap.Bootstrapper.Deployment;
+using BaBaBooeyStrap.Bootstrapper.Deployment.Abstractions;
 using BaBaBooeyStrap.Bootstrapper.FastFlags;
+using BaBaBooeyStrap.Bootstrapper.Mods;
+using BaBaBooeyStrap.Bootstrapper.Profiles;
 using BaBaBooeyStrap.Bootstrapper.Settings;
 using BaBaBooeyStrap.Core;
+using BaBaBooeyStrap.Core.Companion;
+using BaBaBooeyStrap.Core.FastFlags;
 using BaBaBooeyStrap.Core.Launch;
 using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
+using BaBaBooeyStrap.Core.Mods;
+using BaBaBooeyStrap.Core.Networking;
+using BaBaBooeyStrap.Core.Profiles;
+using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.Integrations.Companion;
+using BaBaBooeyStrap.Integrations.Matchmaking;
+using BaBaBooeyStrap.Integrations.Window;
 using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.MultiInstance.Abstractions;
 
@@ -30,6 +45,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
     private string _statusMessage = LocalizationService.Instance.GetString("Str_Common_Ready");
     private string _statusMessageKey = "Str_Common_Ready";
     private object?[] _statusMessageArgs = Array.Empty<object?>();
+    private string _selectedWorkspace = "Home";
+    private string _selectedSubTab = string.Empty;
     private bool _hasUnsavedChanges;
     private bool _isSuppressingDirtyTracking;
 
@@ -47,20 +64,56 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         IJsonManager<Settings>? settingsManager = null,
         IAppUpdateService? appUpdateService = null,
         IGlobalSettingsGuard? globalSettingsGuard = null,
-        WindowSwitcherCoordinator? switcherCoordinator = null)
+        WindowSwitcherCoordinator? switcherCoordinator = null,
+        IRobloxAuthService? authService = null,
+        ICdnMirrorSelector? mirrorSelector = null,
+        ILaunchCoordinator? launchCoordinator = null,
+        FastFlagManager? fastFlagManager = null,
+        IFastFlagInspectorService? fastFlagInspector = null,
+        IModPackService? modPackService = null,
+        IExperienceProfileService? experienceProfileService = null,
+        ICompanionHudStateService? companionHud = null,
+        ISessionTimerService? sessionTimerService = null,
+        ISessionHistoryStore? sessionHistoryStore = null,
+        IRoValraService? roValraService = null,
+        IWasapiAudioController? wasapiAudioController = null,
+        IProcessErgonomicsService? processErgonomicsService = null,
+        WindowManipulationService? windowManipulationService = null,
+        WindowTilingService? windowTilingService = null,
+        ILogger? logger = null,
+        bool loadSynchronously = true)
     {
         _settings = settings ?? new Settings();
         _paths = paths ?? Core.Paths.Current;
         var resolvedSupervisor = processSupervisor ?? new ProcessSupervisor();
         var resolvedGlobalSettings = globalSettingsManager ?? new GlobalSettingsManager(_paths.RobloxGlobalSettings);
         _joinTargetStore = joinTargetStore ?? new JoinTargetStore(_paths.TargetsFile);
-        _fastFlagManager = new FastFlagManager(_paths.GetClientSettingsPath());
+        _fastFlagManager = fastFlagManager ?? new FastFlagManager(_paths.GetClientSettingsPath());
         _settingsManager = settingsManager;
         _stateManager = stateManager;
         _robloxStateManager = robloxStateManager;
         var installerService = new InstallerService(_paths, stateManager);
         _appUpdateService = appUpdateService ?? new AppUpdateService(_paths);
         _switcherCoordinator = switcherCoordinator;
+
+        var resolvedInspector = fastFlagInspector
+            ?? new FastFlagInspectorService(_fastFlagManager, Path.Combine(_paths.Base, "FlagSnapshots"));
+        var resolvedModPacks = modPackService
+            ?? new ModPackService(
+                Path.Combine(_paths.Base, "ModPacks"),
+                Path.Combine(_paths.Base, "PackOverlay"),
+                () => _settings.SelectedSoundPack);
+        var resolvedExperienceProfiles = experienceProfileService
+            ?? new ExperienceProfileService(() => _settings, _paths.GetClientSettingsPath(), resolvedGlobalSettings, _paths.Base);
+        var resolvedTimers = sessionTimerService
+            ?? new SessionTimerService(notesDirectory: Path.Combine(_paths.Base, "PlaceNotes"));
+        var resolvedHistory = sessionHistoryStore
+            ?? new SessionHistoryStore(Path.Combine(_paths.Base, "SessionHistory.json"));
+        var resolvedRoValra = roValraService
+            ?? (launcher as BootstrapperOrchestrator)?.Matchmaking
+            ?? new RoValraService(AppHttpClientFactory.Shared, new SystemPingProbe(), logger ?? Logger.Current);
+        var resolvedAudio = wasapiAudioController ?? new WasapiAudioController();
+        var resolvedErgonomics = processErgonomicsService ?? new ProcessErgonomicsService();
 
         LaunchSettings = new LaunchSettingsViewModel(
             _settings,
@@ -70,7 +123,9 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
             robloxStateManager,
             installerService,
             SetLocalizedStatus,
-            globalSettingsGuard);
+            globalSettingsGuard,
+            mirrorSelector,
+            logger);
 
         FastFlags = new FastFlagsViewModel(_settings, _fastFlagManager);
 
@@ -87,15 +142,54 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
             resolvedGlobalSettings,
             stateManager,
             SetLocalizedStatus,
+            authService: authService,
             globalSettingsGuard: globalSettingsGuard,
-            switcherCoordinator: switcherCoordinator);
+            switcherCoordinator: switcherCoordinator,
+            launchCoordinator: launchCoordinator,
+            loadSynchronously: loadSynchronously);
 
         WindowIntegrations = new WindowAndIntegrationsViewModel(_settings, _paths, SetLocalizedStatus);
+
+        Studio = new StudioViewModel(
+            _settings,
+            _paths,
+            _fastFlagManager,
+            resolvedInspector,
+            resolvedModPacks,
+            resolvedExperienceProfiles,
+            SetLocalizedStatus);
+
+        Companion = new CompanionViewModel(
+            _settings,
+            companionHud,
+            resolvedTimers,
+            resolvedHistory,
+            resolvedRoValra,
+            resolvedAudio,
+            resolvedErgonomics,
+            windowManipulationService,
+            windowTilingService,
+            SetLocalizedStatus);
+
+        SaveSettingsCommand = new RelayCommand(
+            param =>
+            {
+                var target = param as IJsonManager<Settings> ?? _settingsManager;
+                if (target != null)
+                {
+                    SaveSettings(target);
+                }
+            },
+            param => (param as IJsonManager<Settings> ?? _settingsManager) != null);
+
+        DiscardChangesCommand = new RelayCommand(param => DiscardChanges(param as IJsonManager<Settings>));
 
         LaunchSettings.PropertyChanged += OnLaunchSettingsPropertyChanged;
         FastFlags.PropertyChanged += OnFastFlagsPropertyChanged;
         WindowIntegrations.PropertyChanged += OnWindowIntegrationsPropertyChanged;
         AccountManagement.PropertyChanged += OnAccountManagementPropertyChanged;
+        Studio.PropertyChanged += OnStudioPropertyChanged;
+        Companion.PropertyChanged += OnCompanionPropertyChanged;
 
         _languageChangedHandler = (_, _) => RefreshLocalizedProperties();
         LocalizationService.Instance.LanguageChanged += _languageChangedHandler;
@@ -113,28 +207,77 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
     public ModsViewModel Mods { get; }
     public AccountsViewModel AccountManagement { get; }
     public WindowAndIntegrationsViewModel WindowIntegrations { get; }
+    public StudioViewModel Studio { get; }
+    public CompanionViewModel Companion { get; }
+
+    public ICommand SaveSettingsCommand { get; }
+    public ICommand DiscardChangesCommand { get; }
 
     public ObservableCollection<string> NavigationTabs { get; } = new()
     {
-        "Accounts", "FastFlags", "Mods", "Appearance", "Behaviour", "Channel", "Global Settings", "Shortcuts", "About"
+        "Home", "Accounts", "Studio", "Companion", "Settings"
     };
+
+    public string SelectedWorkspace
+    {
+        get => _selectedWorkspace;
+        set => SetProperty(ref _selectedWorkspace, string.IsNullOrWhiteSpace(value) ? "Home" : value);
+    }
+
+    public string SelectedSubTab
+    {
+        get => _selectedSubTab;
+        set => SetProperty(ref _selectedSubTab, value ?? string.Empty);
+    }
 
     public string StatusMessage
     {
         get => _statusMessage;
-        set => SetProperty(ref _statusMessage, value);
+        set
+        {
+            if (SetProperty(ref _statusMessage, value))
+            {
+                OnPropertyChanged(nameof(StatusBannerText));
+            }
+        }
+    }
+
+    public string StatusBannerText
+    {
+        get => StatusMessage;
+        set => StatusMessage = value;
     }
 
     public bool HasUnsavedChanges
     {
         get => _hasUnsavedChanges;
-        private set => SetProperty(ref _hasUnsavedChanges, value);
+        private set
+        {
+            if (SetProperty(ref _hasUnsavedChanges, value))
+            {
+                OnPropertyChanged(nameof(HasPendingChanges));
+            }
+        }
     }
 
-    public void SaveSettings(IJsonManager<Settings> manager)
+    public bool HasPendingChanges => HasUnsavedChanges;
+
+    public async Task InitializeAsync(CancellationToken ct = default)
+    {
+        await AccountManagement.InitializeAsync(ct).ConfigureAwait(true);
+        await Studio.InitializeAsync(ct).ConfigureAwait(true);
+        await Companion.InitializeAsync(ct).ConfigureAwait(true);
+    }
+
+    internal void MarkWorkspaceChanged() => HasUnsavedChanges = true;
+
+    public void SaveSettings(IJsonManager<Settings> manager, bool applyFastFlagPresets = true)
     {
         ArgumentNullException.ThrowIfNull(manager);
-        FastFlags.ApplyFastFlagPresets();
+        if (applyFastFlagPresets)
+        {
+            FastFlags.ApplyFastFlagPresets();
+        }
 
         string? secondaryWarning = null;
         if (LaunchSettings.HasUnsavedGlobalSettings)
@@ -195,6 +338,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
             LaunchSettings.RefreshFromSettings();
             FastFlags.LoadFastFlagPresets();
             WindowIntegrations.RefreshFromSettings();
+            Studio.RefreshFromSettings();
+            Companion.RefreshFromSettings();
             AccountManagement.RefreshMultiInstanceStatus();
             HasUnsavedChanges = false;
         }
@@ -250,6 +395,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
             LaunchSettings.RefreshFromSettings();
             FastFlags.RefreshFromSettings();
             WindowIntegrations.RefreshFromSettings();
+            Studio.RefreshFromSettings();
+            Companion.RefreshFromSettings();
             AccountManagement.ReloadSavedTargets();
             HasUnsavedChanges = false;
         }
@@ -271,6 +418,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
             Mods.RefreshLocalizedProperties();
             AccountManagement.RefreshLocalizedProperties();
             WindowIntegrations.RefreshLocalizedProperties();
+            Studio.RefreshLocalizedProperties();
+            Companion.RefreshLocalizedProperties();
         }
         finally
         {
@@ -290,6 +439,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
             case nameof(LaunchSettingsViewModel.AppUpdateStatusText):
             case nameof(LaunchSettingsViewModel.IsCheckingAppUpdate):
             case nameof(LaunchSettingsViewModel.IsNotCheckingAppUpdate):
+            case nameof(LaunchSettingsViewModel.LiveLogText):
+            case nameof(LaunchSettingsViewModel.LiveLogEntries):
                 return;
             case nameof(LaunchSettingsViewModel.HasUnsavedGlobalSettings):
                 if (LaunchSettings.HasUnsavedGlobalSettings)
@@ -343,6 +494,40 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         }
     }
 
+    private void OnStudioPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_isSuppressingDirtyTracking) return;
+        switch (e.PropertyName)
+        {
+            case nameof(StudioViewModel.SelectedExperienceProfile):
+            case nameof(StudioViewModel.SelectedSnapshot):
+            case nameof(StudioViewModel.DiscoveredModPacks):
+            case nameof(StudioViewModel.ModConflictsSummary):
+            case nameof(StudioViewModel.StatusMessage):
+            case nameof(StudioViewModel.IsBusy):
+                return;
+            default:
+                HasUnsavedChanges = true;
+                return;
+        }
+    }
+
+    private void OnCompanionPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_isSuppressingDirtyTracking) return;
+        switch (e.PropertyName)
+        {
+            case nameof(CompanionViewModel.CurrentSnapshot):
+            case nameof(CompanionViewModel.LastServerHopResult):
+            case nameof(CompanionViewModel.IsLoadingServers):
+            case nameof(CompanionViewModel.StatusMessage):
+                return;
+            default:
+                HasUnsavedChanges = true;
+                return;
+        }
+    }
+
     internal void DetachLocalization()
     {
         LocalizationService.Instance.LanguageChanged -= _languageChangedHandler;
@@ -355,8 +540,11 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         FastFlags.PropertyChanged -= OnFastFlagsPropertyChanged;
         WindowIntegrations.PropertyChanged -= OnWindowIntegrationsPropertyChanged;
         AccountManagement.PropertyChanged -= OnAccountManagementPropertyChanged;
+        Studio.PropertyChanged -= OnStudioPropertyChanged;
+        Companion.PropertyChanged -= OnCompanionPropertyChanged;
         WindowIntegrations.Dispose();
         AccountManagement.Dispose();
+        Companion.Dispose();
         GC.SuppressFinalize(this);
     }
 

@@ -13,11 +13,12 @@ public sealed class WindowManipulationOptions
     public string? CustomIconPath { get; init; }
     public bool BorderlessFullscreen { get; init; }
     public uint TargetProcessId { get; init; }
+    public IReadOnlyList<string>? TargetProcessNames { get; init; }
     public bool SkipOwnProcess { get; init; } = true;
     public Func<nint, uint, string, string, bool>? WindowPredicate { get; init; }
 }
 
-public sealed class WindowManipulationService : IWindowManipulation
+public sealed class WindowManipulationService : IWindowManipulation, IAsyncDisposable
 {
     private sealed record SavedWindowState(uint Style, uint ExStyle, User32.RECT Bounds);
     private sealed record OwnedIconPair(nint SmallIcon, nint LargeIcon);
@@ -32,6 +33,7 @@ public sealed class WindowManipulationService : IWindowManipulation
 
     private readonly IWin32WindowInterop _interop;
     private readonly WindowManipulationOptions _options;
+    private readonly IReadOnlyList<string> _targetProcessNames;
     private readonly ILogger _logger;
     private readonly ConcurrentDictionary<nint, SavedWindowState> _savedStates = new();
     private readonly ConcurrentDictionary<nint, OwnedIconPair> _ownedIcons = new();
@@ -47,6 +49,7 @@ public sealed class WindowManipulationService : IWindowManipulation
     private IReadOnlyDictionary<string, string>? _dynamicPlaceholders;
 
     private Thread? _hookThread;
+    private TaskCompletionSource? _hookExitedTcs;
     private uint _hookThreadId;
     private User32.WinEventDelegate? _winEventDelegate;
     private GCHandle _delegateHandle;
@@ -70,8 +73,31 @@ public sealed class WindowManipulationService : IWindowManipulation
     {
         _interop = interop ?? throw new ArgumentNullException(nameof(interop));
         _options = options ?? new WindowManipulationOptions();
+        _targetProcessNames = NormalizeTargetProcessNames(_options.TargetProcessNames);
         _logger = logger ?? Logger.Current;
         _dynamicPlaceholders = _options.TitlePlaceholders;
+    }
+
+    private static IReadOnlyList<string> NormalizeTargetProcessNames(IReadOnlyList<string>? names)
+    {
+        if (names == null || names.Count == 0)
+        {
+            return ["RobloxPlayerBeta"];
+        }
+
+        var normalized = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in names)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string clean = Path.GetFileNameWithoutExtension(raw.Trim());
+            if (!string.IsNullOrWhiteSpace(clean) && seen.Add(clean))
+            {
+                normalized.Add(clean);
+            }
+        }
+
+        return normalized.Count > 0 ? normalized.AsReadOnly() : ["RobloxPlayerBeta"];
     }
 
     public void StartHook()
@@ -82,127 +108,21 @@ public sealed class WindowManipulationService : IWindowManipulation
             if (_hookRunning) return;
 
             using var readySignal = new ManualResetEventSlim(false);
+            var readyTcs = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hookExitedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Exception? startupError = null;
             uint initializedThreadId = 0;
             bool startupAborted = false;
 
-            User32.WinEventDelegate localDelegate = HandleWinEvent;
-            GCHandle localHandle = GCHandle.Alloc(localDelegate, GCHandleType.Normal);
-            _winEventDelegate = localDelegate;
-            _delegateHandle = localHandle;
+            var createdThread = CreateHookThread(
+                readyTcs,
+                readySignal,
+                hookExitedTcs,
+                () => Volatile.Read(ref startupAborted),
+                tid => Volatile.Write(ref initializedThreadId, tid),
+                ex => startupError = ex);
 
-            Thread? createdThread = null;
-            createdThread = new Thread(() =>
-            {
-                nint createHook = nint.Zero;
-                nint showHook = nint.Zero;
-                nint destroyHook = nint.Zero;
-                nint nameChangeHook = nint.Zero;
-
-                try
-                {
-                    uint currentThreadId = _interop.GetCurrentThreadId();
-
-                    uint flags = User32.WINEVENT_OUTOFCONTEXT;
-                    if (_options.SkipOwnProcess)
-                    {
-                        flags |= User32.WINEVENT_SKIPOWNPROCESS;
-                    }
-
-                    createHook = _interop.SetWinEventHook(
-                        User32.EVENT_OBJECT_CREATE,
-                        User32.EVENT_OBJECT_CREATE,
-                        localDelegate,
-                        _options.TargetProcessId,
-                        0,
-                        flags);
-
-                    showHook = _interop.SetWinEventHook(
-                        User32.EVENT_OBJECT_SHOW,
-                        User32.EVENT_OBJECT_SHOW,
-                        localDelegate,
-                        _options.TargetProcessId,
-                        0,
-                        flags);
-
-                    destroyHook = _interop.SetWinEventHook(
-                        User32.EVENT_OBJECT_DESTROY,
-                        User32.EVENT_OBJECT_DESTROY,
-                        localDelegate,
-                        _options.TargetProcessId,
-                        0,
-                        flags);
-
-                    nameChangeHook = _interop.SetWinEventHook(
-                        User32.EVENT_OBJECT_NAMECHANGE,
-                        User32.EVENT_OBJECT_NAMECHANGE,
-                        localDelegate,
-                        _options.TargetProcessId,
-                        0,
-                        flags);
-
-                    if (createHook == nint.Zero &&
-                        showHook == nint.Zero &&
-                        destroyHook == nint.Zero &&
-                        nameChangeHook == nint.Zero)
-                    {
-                        _logger.Debug("WindowManipulationService", "All SetWinEventHook calls returned zero handles.");
-                    }
-
-                    // Ensure the Win32 message queue is created on this thread before StopHook() can PostThreadMessage(WM_QUIT).
-                    _interop.PeekMessage(out _, nint.Zero, 0, 0, User32.PM_NOREMOVE);
-
-                    Volatile.Write(ref initializedThreadId, currentThreadId);
-                    try { readySignal.Set(); } catch (ObjectDisposedException) { }
-
-                    while (!Volatile.Read(ref startupAborted) &&
-                           _interop.GetMessage(out var msg, nint.Zero, 0, 0) > 0)
-                    {
-                        _interop.TranslateMessage(ref msg);
-                        _interop.DispatchMessage(ref msg);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    startupError = ex;
-                    try { readySignal.Set(); } catch (ObjectDisposedException) { }
-                }
-                finally
-                {
-                    if (createHook != nint.Zero) _interop.UnhookWinEvent(createHook);
-                    if (showHook != nint.Zero) _interop.UnhookWinEvent(showHook);
-                    if (destroyHook != nint.Zero) _interop.UnhookWinEvent(destroyHook);
-                    if (nameChangeHook != nint.Zero) _interop.UnhookWinEvent(nameChangeHook);
-
-                    if (localHandle.IsAllocated)
-                    {
-                        localHandle.Free();
-                    }
-
-                    lock (_hookLock)
-                    {
-                        if (ReferenceEquals(_winEventDelegate, localDelegate))
-                        {
-                            _winEventDelegate = null;
-                        }
-                        if (_delegateHandle == localHandle)
-                        {
-                            _delegateHandle = default;
-                        }
-                        if (ReferenceEquals(_hookThread, createdThread))
-                        {
-                            _hookThread = null;
-                            _hookThreadId = 0;
-                            _hookRunning = false;
-                        }
-                    }
-                }
-            })
-            {
-                IsBackground = true,
-                Name = "BaBaBooeyStrap.WinEventHookLoop"
-            };
-
+            _hookExitedTcs = hookExitedTcs;
             _hookThread = createdThread;
             _hookThread.Start();
             bool signaled = readySignal.Wait(TimeSpan.FromSeconds(3));
@@ -212,6 +132,7 @@ public sealed class WindowManipulationService : IWindowManipulation
                 Volatile.Write(ref startupAborted, true);
                 _hookRunning = false;
                 _hookThread = null;
+                _hookExitedTcs = null;
                 _hookThreadId = 0;
 
                 uint lateThreadId = Volatile.Read(ref initializedThreadId);
@@ -232,6 +153,7 @@ public sealed class WindowManipulationService : IWindowManipulation
             {
                 _hookRunning = false;
                 _hookThread = null;
+                _hookExitedTcs = null;
                 _hookThreadId = 0;
                 throw new InvalidOperationException("Failed to start WinEventHook thread.", startupError);
             }
@@ -241,6 +163,229 @@ public sealed class WindowManipulationService : IWindowManipulation
         }
 
         ScanExistingWindows();
+    }
+
+    public async Task StartHookAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        TaskCompletionSource<uint> readyTcs;
+        Thread createdThread;
+        TaskCompletionSource hookExitedTcs;
+        Exception? startupError = null;
+        int startupAborted = 0;
+        uint initializedThreadId = 0;
+
+        lock (_hookLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_hookRunning) return;
+
+            readyTcs = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+            hookExitedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            createdThread = CreateHookThread(
+                readyTcs,
+                readySignal: null,
+                hookExitedTcs,
+                () => Volatile.Read(ref startupAborted) != 0,
+                tid => Volatile.Write(ref initializedThreadId, tid),
+                ex => startupError = ex);
+
+            _hookExitedTcs = hookExitedTcs;
+            _hookThread = createdThread;
+            _hookThread.Start();
+        }
+
+        try
+        {
+            uint tid = await readyTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+            if (startupError != null)
+            {
+                throw new InvalidOperationException("Failed to start WinEventHook thread.", startupError);
+            }
+
+            lock (_hookLock)
+            {
+                if (_disposed || !ReferenceEquals(_hookThread, createdThread))
+                {
+                    Volatile.Write(ref startupAborted, 1);
+                    if (tid != 0) _interop.PostThreadMessage(tid, User32.WM_QUIT, nint.Zero, nint.Zero);
+                    return;
+                }
+
+                _hookThreadId = tid;
+                _hookRunning = true;
+            }
+        }
+        catch (TimeoutException)
+        {
+            Volatile.Write(ref startupAborted, 1);
+            lock (_hookLock)
+            {
+                if (ReferenceEquals(_hookThread, createdThread))
+                {
+                    _hookRunning = false;
+                    _hookThread = null;
+                    _hookExitedTcs = null;
+                    _hookThreadId = 0;
+                }
+            }
+            uint lateTid = Volatile.Read(ref initializedThreadId);
+            if (lateTid != 0) _interop.PostThreadMessage(lateTid, User32.WM_QUIT, nint.Zero, nint.Zero);
+            throw new InvalidOperationException("Failed to initialize WinEventHook thread message queue within timeout.");
+        }
+        catch
+        {
+            Volatile.Write(ref startupAborted, 1);
+            lock (_hookLock)
+            {
+                if (ReferenceEquals(_hookThread, createdThread))
+                {
+                    _hookRunning = false;
+                    _hookThread = null;
+                    _hookExitedTcs = null;
+                    _hookThreadId = 0;
+                }
+            }
+            uint lateTid = Volatile.Read(ref initializedThreadId);
+            if (lateTid != 0) _interop.PostThreadMessage(lateTid, User32.WM_QUIT, nint.Zero, nint.Zero);
+            throw;
+        }
+
+        ScanExistingWindows();
+    }
+
+    private Thread CreateHookThread(
+        TaskCompletionSource<uint> readyTcs,
+        ManualResetEventSlim? readySignal,
+        TaskCompletionSource hookExitedTcs,
+        Func<bool> isAborted,
+        Action<uint> onThreadIdInitialized,
+        Action<Exception> onStartupError)
+    {
+        User32.WinEventDelegate localDelegate = HandleWinEvent;
+        GCHandle localHandle = GCHandle.Alloc(localDelegate, GCHandleType.Normal);
+        _winEventDelegate = localDelegate;
+        _delegateHandle = localHandle;
+
+        Thread? createdThread = null;
+        createdThread = new Thread(() =>
+        {
+            nint createHook = nint.Zero;
+            nint showHook = nint.Zero;
+            nint destroyHook = nint.Zero;
+            nint nameChangeHook = nint.Zero;
+
+            try
+            {
+                uint currentThreadId = _interop.GetCurrentThreadId();
+
+                uint flags = User32.WINEVENT_OUTOFCONTEXT;
+                if (_options.SkipOwnProcess)
+                {
+                    flags |= User32.WINEVENT_SKIPOWNPROCESS;
+                }
+
+                createHook = _interop.SetWinEventHook(
+                    User32.EVENT_OBJECT_CREATE,
+                    User32.EVENT_OBJECT_CREATE,
+                    localDelegate,
+                    _options.TargetProcessId,
+                    0,
+                    flags);
+
+                showHook = _interop.SetWinEventHook(
+                    User32.EVENT_OBJECT_SHOW,
+                    User32.EVENT_OBJECT_SHOW,
+                    localDelegate,
+                    _options.TargetProcessId,
+                    0,
+                    flags);
+
+                destroyHook = _interop.SetWinEventHook(
+                    User32.EVENT_OBJECT_DESTROY,
+                    User32.EVENT_OBJECT_DESTROY,
+                    localDelegate,
+                    _options.TargetProcessId,
+                    0,
+                    flags);
+
+                nameChangeHook = _interop.SetWinEventHook(
+                    User32.EVENT_OBJECT_NAMECHANGE,
+                    User32.EVENT_OBJECT_NAMECHANGE,
+                    localDelegate,
+                    _options.TargetProcessId,
+                    0,
+                    flags);
+
+                if (createHook == nint.Zero &&
+                    showHook == nint.Zero &&
+                    destroyHook == nint.Zero &&
+                    nameChangeHook == nint.Zero)
+                {
+                    _logger.Debug("WindowManipulationService", "All SetWinEventHook calls returned zero handles.");
+                }
+
+                _interop.PeekMessage(out _, nint.Zero, 0, 0, User32.PM_NOREMOVE);
+
+                onThreadIdInitialized(currentThreadId);
+                readyTcs.TrySetResult(currentThreadId);
+                try { readySignal?.Set(); } catch (ObjectDisposedException) { }
+
+                while (!isAborted() &&
+                       _interop.GetMessage(out var msg, nint.Zero, 0, 0) > 0)
+                {
+                    _interop.TranslateMessage(ref msg);
+                    _interop.DispatchMessage(ref msg);
+                }
+            }
+            catch (Exception ex)
+            {
+                onStartupError(ex);
+                readyTcs.TrySetException(ex);
+                try { readySignal?.Set(); } catch (ObjectDisposedException) { }
+            }
+            finally
+            {
+                if (createHook != nint.Zero) _interop.UnhookWinEvent(createHook);
+                if (showHook != nint.Zero) _interop.UnhookWinEvent(showHook);
+                if (destroyHook != nint.Zero) _interop.UnhookWinEvent(destroyHook);
+                if (nameChangeHook != nint.Zero) _interop.UnhookWinEvent(nameChangeHook);
+
+                if (localHandle.IsAllocated)
+                {
+                    localHandle.Free();
+                }
+
+                lock (_hookLock)
+                {
+                    if (ReferenceEquals(_winEventDelegate, localDelegate))
+                    {
+                        _winEventDelegate = null;
+                    }
+                    if (_delegateHandle == localHandle)
+                    {
+                        _delegateHandle = default;
+                    }
+                    if (ReferenceEquals(_hookThread, createdThread))
+                    {
+                        _hookThread = null;
+                        _hookThreadId = 0;
+                        _hookRunning = false;
+                        _hookExitedTcs = null;
+                    }
+                }
+
+                hookExitedTcs.TrySetResult();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "BaBaBooeyStrap.WinEventHookLoop"
+        };
+
+        return createdThread;
     }
 
     public void StopHook()
@@ -255,6 +400,7 @@ public sealed class WindowManipulationService : IWindowManipulation
             threadToJoin = _hookThread;
             threadId = _hookThreadId;
             _hookThread = null;
+            _hookExitedTcs = null;
             _hookThreadId = 0;
         }
 
@@ -263,9 +409,44 @@ public sealed class WindowManipulationService : IWindowManipulation
             _interop.PostThreadMessage(threadId, User32.WM_QUIT, nint.Zero, nint.Zero);
         }
 
-        if (threadToJoin != null && threadToJoin.IsAlive)
+        if (threadToJoin != null && threadToJoin.IsAlive && Thread.CurrentThread != threadToJoin)
         {
             threadToJoin.Join(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    public async Task StopHookAsync(CancellationToken ct = default)
+    {
+        Thread? threadToJoin;
+        TaskCompletionSource? exitedTcs;
+        uint threadId;
+
+        lock (_hookLock)
+        {
+            if (!_hookRunning && _hookThread == null) return;
+            _hookRunning = false;
+            threadToJoin = _hookThread;
+            exitedTcs = _hookExitedTcs;
+            threadId = _hookThreadId;
+            _hookThread = null;
+            _hookExitedTcs = null;
+            _hookThreadId = 0;
+        }
+
+        if (threadId != 0)
+        {
+            _interop.PostThreadMessage(threadId, User32.WM_QUIT, nint.Zero, nint.Zero);
+        }
+
+        if (exitedTcs != null && Thread.CurrentThread != threadToJoin)
+        {
+            try
+            {
+                await exitedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
         }
     }
 
@@ -740,7 +921,15 @@ public sealed class WindowManipulationService : IWindowManipulation
         try
         {
             using var proc = Process.GetProcessById((int)pid);
-            isRoblox = proc.ProcessName.Equals("RobloxPlayerBeta", StringComparison.OrdinalIgnoreCase);
+            string procName = proc.ProcessName;
+            for (int i = 0; i < _targetProcessNames.Count; i++)
+            {
+                if (procName.Equals(_targetProcessNames[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    isRoblox = true;
+                    break;
+                }
+            }
         }
         catch
         {
@@ -864,7 +1053,25 @@ public sealed class WindowManipulationService : IWindowManipulation
         }
 
         StopHook();
+        CleanupDisposedResources();
+        GC.SuppressFinalize(this);
+    }
 
+    public async ValueTask DisposeAsync()
+    {
+        lock (_hookLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+
+        await StopHookAsync().ConfigureAwait(false);
+        CleanupDisposedResources();
+        GC.SuppressFinalize(this);
+    }
+
+    private void CleanupDisposedResources()
+    {
         foreach (var hWnd in _ownedIcons.Keys.ToList())
         {
             if (_interop.IsWindow(hWnd))
@@ -884,7 +1091,5 @@ public sealed class WindowManipulationService : IWindowManipulation
             _inFlightTitleUpdates.Clear();
         }
         _robloxPidCache.Clear();
-
-        GC.SuppressFinalize(this);
     }
 }

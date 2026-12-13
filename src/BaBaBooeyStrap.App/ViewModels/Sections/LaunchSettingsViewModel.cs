@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -7,8 +8,11 @@ using BaBaBooeyStrap.Bootstrapper.Deployment.Abstractions;
 using BaBaBooeyStrap.Bootstrapper.Settings;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Interop;
+using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Networking;
+using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
 
 namespace BaBaBooeyStrap.App.ViewModels.Sections;
@@ -22,6 +26,8 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
     private readonly IJsonManager<RobloxState>? _robloxStateManager;
     private readonly InstallerService _installerService;
     private readonly IGlobalSettingsGuard? _globalSettingsGuard;
+    private ICdnMirrorSelector? _mirrorSelector;
+    private readonly ILogger _logger;
     private readonly Action<string, object?[]> _setLocalizedStatus;
 
     private string _cdnTestResult = LocalizationService.Instance.GetString("Str_Common_NotTestedYet");
@@ -44,7 +50,9 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
         IJsonManager<RobloxState>? robloxStateManager,
         InstallerService installerService,
         Action<string, object?[]> setLocalizedStatus,
-        IGlobalSettingsGuard? globalSettingsGuard = null)
+        IGlobalSettingsGuard? globalSettingsGuard = null,
+        ICdnMirrorSelector? mirrorSelector = null,
+        ILogger? logger = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _paths = paths ?? throw new ArgumentNullException(nameof(paths));
@@ -54,10 +62,18 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
         _installerService = installerService ?? throw new ArgumentNullException(nameof(installerService));
         _setLocalizedStatus = setLocalizedStatus ?? throw new ArgumentNullException(nameof(setLocalizedStatus));
         _globalSettingsGuard = globalSettingsGuard;
+        _mirrorSelector = mirrorSelector;
+        _logger = logger ?? Logger.Current;
 
         if (_stateManager != null)
         {
             _forceReinstall = _stateManager.Prop.ForceReinstall;
+        }
+
+        if (_settings.DeveloperMode)
+        {
+            _logger.MinLevel = LogLevel.Debug;
+            RefreshLiveLogs();
         }
 
         LoadGlobalSettingsSafe();
@@ -65,11 +81,23 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
 
     // --- Launcher Behaviour ---
     public bool CheckForUpdates { get => _settings.CheckForUpdates; set => SetModelProperty(_settings.CheckForUpdates, value, v => _settings.CheckForUpdates = v); }
+    public bool CheckForAppUpdates
+    {
+        get => _settings.CheckForAppUpdates;
+        set
+        {
+            if (SetModelProperty(_settings.CheckForAppUpdates, value, v => _settings.CheckForAppUpdates = v))
+            {
+                OnPropertyChanged(nameof(CheckAppUpdates));
+            }
+        }
+    }
     public bool CheckAppUpdates
     {
-        get => _settings.CheckAppUpdates;
-        set => SetModelProperty(_settings.CheckAppUpdates, value, v => _settings.CheckAppUpdates = v);
+        get => CheckForAppUpdates;
+        set => CheckForAppUpdates = value;
     }
+    public bool ShowLauncherTrayIcon { get => _settings.ShowLauncherTrayIcon; set => SetModelProperty(_settings.ShowLauncherTrayIcon, value, v => _settings.ShowLauncherTrayIcon = v); }
     public bool RunOnStartup
     {
         get => _settings.RunOnStartup;
@@ -77,28 +105,73 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
     }
     public bool BackgroundUpdatesEnabled { get => _settings.BackgroundUpdatesEnabled; set => SetModelProperty(_settings.BackgroundUpdatesEnabled, value, v => _settings.BackgroundUpdatesEnabled = v); }
     public bool ConfirmLaunches { get => _settings.ConfirmLaunches; set => SetModelProperty(_settings.ConfirmLaunches, value, v => _settings.ConfirmLaunches = v); }
-    public bool ForceLocalData { get => _settings.ForceLocalData; set => SetModelProperty(_settings.ForceLocalData, value, v => _settings.ForceLocalData = v); }
-    public bool StaticDirectory { get => _settings.StaticDirectory; set => SetModelProperty(_settings.StaticDirectory, value, v => _settings.StaticDirectory = v); }
     public bool WPFSoftwareRender { get => _settings.WPFSoftwareRender; set => SetModelProperty(_settings.WPFSoftwareRender, value, v => _settings.WPFSoftwareRender = v); }
-    public bool DeveloperMode { get => _settings.DeveloperMode; set => SetModelProperty(_settings.DeveloperMode, value, v => _settings.DeveloperMode = v); }
+    public bool DeveloperMode
+    {
+        get => _settings.DeveloperMode;
+        set
+        {
+            if (SetModelProperty(_settings.DeveloperMode, value, v => _settings.DeveloperMode = v))
+            {
+                _logger.MinLevel = value ? LogLevel.Debug : LogLevel.Info;
+                if (value)
+                {
+                    RefreshLiveLogs();
+                }
+            }
+        }
+    }
     public bool DebugDisableVersionPackageCleanup { get => _settings.DebugDisableVersionPackageCleanup; set => SetModelProperty(_settings.DebugDisableVersionPackageCleanup, value, v => _settings.DebugDisableVersionPackageCleanup = v); }
 
+    public ObservableCollection<string> LiveLogEntries { get; } = new();
+    public string LiveLogText => string.Join(Environment.NewLine, LiveLogEntries);
+
+    public void RefreshLiveLogs()
+    {
+        LiveLogEntries.Clear();
+        foreach (string line in _logger.History)
+        {
+            LiveLogEntries.Add(line);
+        }
+        OnPropertyChanged(nameof(LiveLogText));
+    }
+
+    public void ClearLiveLogs()
+    {
+        LiveLogEntries.Clear();
+        OnPropertyChanged(nameof(LiveLogText));
+    }
+
     // --- Channel & CDN ---
-    public IReadOnlyList<ChannelChangeMode> AvailableChannelChangeModes { get; } = Enum.GetValues<ChannelChangeMode>();
-    public IReadOnlyList<DistributorType> AvailableDistributorTypes { get; } = Enum.GetValues<DistributorType>();
-    public IReadOnlyList<WebEnvironment> AvailableWebEnvironments { get; } = Enum.GetValues<WebEnvironment>();
-    public IReadOnlyList<RobloxTheme> AvailableRobloxThemes { get; } = Enum.GetValues<RobloxTheme>();
+    public IReadOnlyList<ChannelChangeMode> AvailableChannelChangeModes { get; } = [ChannelChangeMode.Ignore, ChannelChangeMode.Prompt, ChannelChangeMode.ForceSwitch];
     public IReadOnlyList<string> GlobalMirrors => CdnMirrorSelectorDefaults.GlobalMirrors;
 
     public string Channel { get => _settings.Channel; set => SetModelProperty(_settings.Channel, value, v => _settings.Channel = v); }
     public ChannelChangeMode SelectedChannelChangeMode { get => _settings.ChannelChangeMode; set => SetModelProperty(_settings.ChannelChangeMode, value, v => _settings.ChannelChangeMode = v); }
-    public DistributorType SelectedDistributorType { get => _settings.DistributorType; set => SetModelProperty(_settings.DistributorType, value, v => _settings.DistributorType = v); }
-    public WebEnvironment SelectedWebEnvironment { get => _settings.WebEnvironment; set => SetModelProperty(_settings.WebEnvironment, value, v => _settings.WebEnvironment = v); }
     public string RobloxDomain { get => _settings.RobloxDomain; set => SetModelProperty(_settings.RobloxDomain, value, v => _settings.RobloxDomain = v); }
-    public string Locale { get => _settings.Locale; set => SetModelProperty(_settings.Locale, value, v => _settings.Locale = v); }
-    public bool ForceRobloxLanguage { get => _settings.ForceRobloxLanguage; set => SetModelProperty(_settings.ForceRobloxLanguage, value, v => _settings.ForceRobloxLanguage = v); }
-    public RobloxTheme SelectedRobloxTheme { get => _settings.RobloxTheme; set => SetModelProperty(_settings.RobloxTheme, value, v => _settings.RobloxTheme = v); }
-    public bool EnableRobloxBackgroundApp { get => _settings.EnableRobloxBackgroundApp; set => SetModelProperty(_settings.EnableRobloxBackgroundApp, value, v => _settings.EnableRobloxBackgroundApp = v); }
+    public string Locale
+    {
+        get => _settings.Locale;
+        set
+        {
+            if (SetModelProperty(_settings.Locale, value, v => _settings.Locale = v))
+            {
+                OnPropertyChanged(nameof(EffectiveRobloxLocalePreview));
+            }
+        }
+    }
+    public bool ForceRobloxLanguage
+    {
+        get => _settings.ForceRobloxLanguage;
+        set
+        {
+            if (SetModelProperty(_settings.ForceRobloxLanguage, value, v => _settings.ForceRobloxLanguage = v))
+            {
+                OnPropertyChanged(nameof(EffectiveRobloxLocalePreview));
+            }
+        }
+    }
+    public string EffectiveRobloxLocalePreview => RobloxLocaleResolver.ResolveEffectiveLocale(_settings) ?? "auto";
 
     public bool ForceReinstall
     {
@@ -264,9 +337,9 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
     public string LogsPath => _paths.Logs;
 
     // --- About ---
-    public string AppVersion => Assembly.GetEntryAssembly()?.GetName().Version?.ToString()
-        ?? typeof(MainWindowViewModel).Assembly.GetName().Version?.ToString()
-        ?? "1.0.0.0";
+    public string AppVersion => typeof(MainWindowViewModel).Assembly.GetName().Version?.ToString()
+        ?? Assembly.GetEntryAssembly()?.GetName().Version?.ToString()
+        ?? "2.0.0.0";
 
     public string RuntimeInfo => $".NET {Environment.Version} | {(Environment.Is64BitProcess ? "win-x64" : "win-x86")} | {Environment.OSVersion}";
 
@@ -300,9 +373,7 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
     public void ResetChannelDefaults()
     {
         Channel = "production";
-        SelectedChannelChangeMode = ChannelChangeMode.Automatic;
-        SelectedDistributorType = DistributorType.Global;
-        SelectedWebEnvironment = WebEnvironment.Production;
+        SelectedChannelChangeMode = ChannelChangeMode.ForceSwitch;
         RobloxDomain = "roblox.com";
         Locale = "nil";
         ForceRobloxLanguage = false;
@@ -318,24 +389,26 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
     public void RefreshFromSettings()
     {
         OnPropertyChanged(nameof(CheckForUpdates));
+        OnPropertyChanged(nameof(CheckForAppUpdates));
         OnPropertyChanged(nameof(CheckAppUpdates));
+        OnPropertyChanged(nameof(ShowLauncherTrayIcon));
         OnPropertyChanged(nameof(RunOnStartup));
         OnPropertyChanged(nameof(BackgroundUpdatesEnabled));
         OnPropertyChanged(nameof(ConfirmLaunches));
-        OnPropertyChanged(nameof(ForceLocalData));
-        OnPropertyChanged(nameof(StaticDirectory));
         OnPropertyChanged(nameof(WPFSoftwareRender));
         OnPropertyChanged(nameof(DeveloperMode));
         OnPropertyChanged(nameof(DebugDisableVersionPackageCleanup));
         OnPropertyChanged(nameof(Channel));
         OnPropertyChanged(nameof(SelectedChannelChangeMode));
-        OnPropertyChanged(nameof(SelectedDistributorType));
-        OnPropertyChanged(nameof(SelectedWebEnvironment));
         OnPropertyChanged(nameof(RobloxDomain));
         OnPropertyChanged(nameof(Locale));
         OnPropertyChanged(nameof(ForceRobloxLanguage));
-        OnPropertyChanged(nameof(SelectedRobloxTheme));
-        OnPropertyChanged(nameof(EnableRobloxBackgroundApp));
+        OnPropertyChanged(nameof(EffectiveRobloxLocalePreview));
+        _logger.MinLevel = _settings.DeveloperMode ? LogLevel.Debug : LogLevel.Info;
+        if (_settings.DeveloperMode)
+        {
+            RefreshLiveLogs();
+        }
     }
 
     public async Task TestFastestCdnMirrorAsync()
@@ -348,9 +421,12 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
         CdnTestResult = LocalizedFormatHelper.Format(_cdnTestResultKey, _cdnTestResultArgs);
         try
         {
-            var selector = new CdnMirrorSelector();
+            var selector = _mirrorSelector ??= new CdnMirrorSelector(AppHttpClientFactory.Shared);
             var sw = Stopwatch.StartNew();
-            string optimal = await selector.ResolveOptimalCdnUrlAsync(forceRefresh: true);
+            string optimal = selector is CdnMirrorSelector concreteSelector
+                ? await concreteSelector.ResolveOptimalCdnUrlAsync(forceRefresh: true)
+                : (await selector.ResolveOrderedCdnUrlsAsync(forceRefresh: true)).FirstOrDefault()
+                  ?? await selector.ResolveOptimalCdnUrlAsync();
             sw.Stop();
             _cdnTestResultKey = "Str_Channel_MirrorOptimalFormat";
             _cdnTestResultArgs = [optimal, sw.ElapsedMilliseconds];
@@ -443,5 +519,6 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
             AppUpdateStatusText = LocalizedFormatHelper.Format(_appUpdateStatusKey, _appUpdateStatusArgs);
         }
         OnPropertyChanged(nameof(InstalledPlayerVersion));
+        OnPropertyChanged(nameof(EffectiveRobloxLocalePreview));
     }
 }

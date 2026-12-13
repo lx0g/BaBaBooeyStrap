@@ -1,10 +1,11 @@
 using System.Diagnostics;
 using BaBaBooeyStrap.Core.Interop;
+using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.MultiInstance.Abstractions;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 using Xunit;
 
@@ -30,8 +31,8 @@ public sealed class MultiInstance_With_CliLaunchTests : IClassFixture<MockRoblox
         var status = controller.GetStatus();
         status.OwnsMutex.Should().BeTrue();
 
-        var router1 = new LaunchSettingsRouter(new[] { "roblox-player:1+launchmode:play+gameinfo:ticket_acc1" });
-        router1.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+        var settings1 = new LaunchSettings(new[] { "roblox-player:1+launchmode:play+gameinfo:ticket_acc1" });
+        settings1.RobloxLaunchMode.Should().Be(LaunchMode.Player);
 
         var gateResult1 = LaunchGate.VerifyLaunchReadiness(controller, multiInstanceEnabled: true);
         gateResult1.CanLaunch.Should().BeTrue();
@@ -39,8 +40,8 @@ public sealed class MultiInstance_With_CliLaunchTests : IClassFixture<MockRoblox
         var t0 = DateTime.UtcNow;
         supervisor.RegisterProcess(4001);
 
-        var router2 = new LaunchSettingsRouter(new[] { "roblox-player:1+launchmode:play+gameinfo:ticket_acc2" });
-        router2.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+        var settings2 = new LaunchSettings(new[] { "roblox-player:1+launchmode:play+gameinfo:ticket_acc2" });
+        settings2.RobloxLaunchMode.Should().Be(LaunchMode.Player);
 
         var gateResult2 = LaunchGate.VerifyLaunchReadiness(controller, multiInstanceEnabled: true);
         gateResult2.CanLaunch.Should().BeTrue();
@@ -63,8 +64,8 @@ public sealed class MultiInstance_With_CliLaunchTests : IClassFixture<MockRoblox
         using var controller = new WindowsMultiInstanceController(helper.MutexName, helper.EventName);
 
         controller.Enable();
-        var router = new LaunchSettingsRouter(new[] { "roblox-player:1+launchmode:play+gameinfo:ticket123" });
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+        var launchSettings = new LaunchSettings(new[] { "roblox-player:1+launchmode:play+gameinfo:ticket123" });
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
 
         var gateResult = LaunchGate.VerifyLaunchReadiness(controller, multiInstanceEnabled: true);
 
@@ -78,18 +79,18 @@ public sealed class MultiInstance_With_CliLaunchTests : IClassFixture<MockRoblox
     public async Task T3_MultiInstance_CliLaunch_WindowProbeDetection_TriggersNextLaunchSequence()
     {
         const int simulatedPid = 4410;
-        using var testWindow = new NativeTestWindow("RobloxTestClient_4410", visible: true);
+        using var testWindow = new E2eNativeTestWindow("RobloxTestClient_4410", visible: true);
 
         var probeDelegate = new Func<IReadOnlyList<ClientWindowInfo>>(() =>
-            new[] { new ClientWindowInfo(simulatedPid, testWindow.Handle, true) });
+            new[] { new ClientWindowInfo(simulatedPid, testWindow.Hwnd, true) });
 
         var supervisor = new ProcessSupervisor(probeDelegate);
-        var router = new LaunchSettingsRouter(new[] { "roblox-player:1+launchmode:play+gameinfo:ticket_probe" });
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+        var launchSettings = new LaunchSettings(new[] { "roblox-player:1+launchmode:play+gameinfo:ticket_probe" });
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
 
         var windowHwnd = await supervisor.WaitForNewClientMainWindowAsync(simulatedPid, TimeSpan.FromSeconds(3));
 
-        windowHwnd.Should().Be(testWindow.Handle);
+        windowHwnd.Should().Be(testWindow.Hwnd);
         supervisor.RegisterProcess(simulatedPid);
         supervisor.TrackedPids.Should().Contain(simulatedPid);
     }
@@ -107,8 +108,8 @@ public sealed class MultiInstance_With_CliLaunchTests : IClassFixture<MockRoblox
 
         var tasks = tickets.Select((ticket, idx) => Task.Run(async () =>
         {
-            var router = new LaunchSettingsRouter(new[] { $"roblox-player:1+launchmode:play+gameinfo:{ticket}" });
-            router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+            var launchSettings = new LaunchSettings(new[] { $"roblox-player:1+launchmode:play+gameinfo:{ticket}" });
+            launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
 
             var gateResult = LaunchGate.VerifyLaunchReadiness(controller, multiInstanceEnabled: true);
             gateResult.CanLaunch.Should().BeTrue();

@@ -1,4 +1,6 @@
 using System.Text;
+using BaBaBooeyStrap.App.Services;
+using BaBaBooeyStrap.App.ViewModels;
 using BaBaBooeyStrap.Bootstrapper.FastFlags;
 using BaBaBooeyStrap.Bootstrapper.Mods;
 using BaBaBooeyStrap.Core;
@@ -7,47 +9,52 @@ using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 using Xunit;
 
 namespace BaBaBooeyStrap.Tests.Tier4_RealWorldScenarios;
 
+[Trait("Tier", "Tier4")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F01")]
 [Collection("LocalizationSingleton")]
 public sealed class Scenario6_SettingsAndLifecycleTests
 {
     [Fact]
     public void Scenario6_FirstRunLifecycle_InitializesPathsSettingsStateAndStructuredLogs()
     {
-        // Arrange: Clean user sandbox
-        using var env = new MockRobloxEnvironment();
-        var paths = new PathProvider(env.BaBaBooeyStrapPath);
-        paths.EnsureDirectoriesExist();
+        // Arrange: Clean TestSandboxPaths sandbox
+        using var sandbox = new TestSandboxPaths();
 
         string logFilePath;
         using (var logger = new Logger { MinLevel = LogLevel.Debug })
         {
-            logger.Initialize(paths.Logs);
+            logger.Initialize(sandbox.Logs);
             logFilePath = logger.FileLocation!;
             logger.Info("Bootstrap", $"Initialized paths at {Path.Combine(Paths.UserProfile, "AppData", "Local", "BaBaBooeyStrap")}");
 
-            // Configure Settings (F2)
-            var settingsMgr = new JsonManager<Settings>(paths.SettingsFile);
+            // Configure v2 Settings via SettingsStore
+            var settingsMgr = new SettingsStore(sandbox.SettingsFile);
             settingsMgr.Load();
-            settingsMgr.Prop.Theme = Theme.Dark;
+            settingsMgr.Prop.ThemePalette = ThemePalette.EmeraldTerminal;
+            settingsMgr.Prop.ThemeMode = ThemeMode.Dark;
+            settingsMgr.Prop.ReducedMotion = true;
+            settingsMgr.Prop.BackgroundUpdatesEnabled = true;
+            settingsMgr.Prop.DeveloperMode = true;
             settingsMgr.Prop.BootstrapperStyle = BootstrapperStyle.ByfronDialog;
             settingsMgr.Prop.MultiInstanceLaunchDelayMs = 2000;
             settingsMgr.Save();
 
             // Record AppState & RobloxState (F2)
-            var appStateMgr = new JsonManager<AppState>(paths.StateFile);
+            var appStateMgr = new JsonManager<AppState>(sandbox.StateFile);
             appStateMgr.Load();
             appStateMgr.Prop.VersionGuid = "version-scenario6-init";
             appStateMgr.Prop.Version = "0.642.0.100";
             appStateMgr.Prop.PackageHashes["RobloxApp.zip"] = "abc123def456";
             appStateMgr.Save();
 
-            var rbxStateMgr = new JsonManager<RobloxState>(paths.RobloxStateFile);
+            var rbxStateMgr = new JsonManager<RobloxState>(sandbox.RobloxStateFile);
             rbxStateMgr.Load();
             rbxStateMgr.Prop.Player.VersionGuid = "version-scenario6-init";
             rbxStateMgr.Prop.ModManifest.Add("content/sounds/ouch.ogg");
@@ -58,18 +65,27 @@ public sealed class Scenario6_SettingsAndLifecycleTests
         }
 
         // Assert: Reload all JSON state files & inspect log file on disk
-        var reloadedSettings = new JsonManager<Settings>(paths.SettingsFile);
+        var reloadedSettings = new SettingsStore(sandbox.SettingsFile);
         reloadedSettings.Load();
-        reloadedSettings.Prop.Theme.Should().Be(Theme.Dark);
+        reloadedSettings.Prop.SettingsVersion.Should().Be(Settings.CurrentSettingsVersion);
+        reloadedSettings.Prop.ThemePalette.Should().Be(ThemePalette.EmeraldTerminal);
+        reloadedSettings.Prop.ThemeMode.Should().Be(ThemeMode.Dark);
+        reloadedSettings.Prop.ReducedMotion.Should().BeTrue();
+        reloadedSettings.Prop.BackgroundUpdatesEnabled.Should().BeTrue();
+        reloadedSettings.Prop.DeveloperMode.Should().BeTrue();
         reloadedSettings.Prop.BootstrapperStyle.Should().Be(BootstrapperStyle.ByfronDialog);
         reloadedSettings.Prop.MultiInstanceLaunchDelayMs.Should().Be(2000);
 
-        var reloadedAppState = new JsonManager<AppState>(paths.StateFile);
+        string settingsDiskJson = File.ReadAllText(sandbox.SettingsFile, Encoding.UTF8);
+        settingsDiskJson.Should().NotContain("\"Theme\":");
+        settingsDiskJson.Should().NotContain("\"UseDisableAppPatch\":");
+
+        var reloadedAppState = new JsonManager<AppState>(sandbox.StateFile);
         reloadedAppState.Load();
         reloadedAppState.Prop.VersionGuid.Should().Be("version-scenario6-init");
         reloadedAppState.Prop.PackageHashes.Should().ContainKey("RobloxApp.zip");
 
-        var reloadedRbxState = new JsonManager<RobloxState>(paths.RobloxStateFile);
+        var reloadedRbxState = new JsonManager<RobloxState>(sandbox.RobloxStateFile);
         reloadedRbxState.Load();
         reloadedRbxState.Prop.Player.VersionGuid.Should().Be("version-scenario6-init");
         reloadedRbxState.Prop.ModManifest.Should().Contain("content/sounds/ouch.ogg");
@@ -96,13 +112,13 @@ public sealed class Scenario6_SettingsAndLifecycleTests
         var settingsMgr = new JsonManager<Settings>(paths.SettingsFile);
         settingsMgr.Load();
 
-        // Act 1: User edits theme & acrylic settings via MainWindowViewModel (F22)
-        var mainVm = new MainWindowViewModel(settingsMgr.Prop, accountStore);
-        Theme? observedTheme = null;
-        mainVm.ThemeChanged += (_, t) => observedTheme = t;
-        mainVm.CurrentTheme = Theme.Light;
-        mainVm.UseAcrylicBackground = true;
-        mainVm.AcrylicBackgroundOpacity = 180;
+        // Act 1: User edits theme & acrylic settings via MainWindowViewModel (F15/F16)
+        using var mainVm = new MainWindowViewModel(settingsMgr.Prop, accountStore: accountStore, paths: paths);
+        ThemeMode? observedTheme = null;
+        mainVm.WindowIntegrations.ThemeModeChanged += (_, t) => observedTheme = t;
+        mainVm.WindowIntegrations.CurrentThemeMode = ThemeMode.Light;
+        mainVm.WindowIntegrations.UseAcrylicBackground = true;
+        mainVm.WindowIntegrations.AcrylicBackgroundOpacity = 180;
         mainVm.SaveSettings(settingsMgr);
 
         // Act 2: User edits FastFlags in FastFlagEditorViewModel (F23), exports to Modifications, overlays onto version (F12, F13)
@@ -124,12 +140,12 @@ public sealed class Scenario6_SettingsAndLifecycleTests
         rbxStateMgr.Save();
 
         // Assert
-        observedTheme.Should().Be(Theme.Light);
-        mainVm.Accounts.Should().ContainSingle(a => a.Username == "Scenario6User");
+        observedTheme.Should().Be(ThemeMode.Light);
+        mainVm.AccountManagement.Accounts.Should().ContainSingle(a => a.Username == "Scenario6User");
 
         var reloadedSettings = new JsonManager<Settings>(paths.SettingsFile);
         reloadedSettings.Load();
-        reloadedSettings.Prop.Theme.Should().Be(Theme.Light);
+        reloadedSettings.Prop.ThemeMode.Should().Be(ThemeMode.Light);
         reloadedSettings.Prop.UseAcrylicBackground.Should().BeTrue();
         reloadedSettings.Prop.AcrylicBackgroundOpacity.Should().Be(180);
 
@@ -168,10 +184,10 @@ public sealed class Scenario6_SettingsAndLifecycleTests
         settingsMgr.Save();
 
         // Act: Background keep-alive via system tray
-        using var tray = new NotifyIconWrapper();
+        using var tray = new NotifyIconWrapper(headlessMode: true);
         tray.Initialize();
         tray.IsTrayActive.Should().BeTrue();
-        tray.ContextMenuActions.Should().Contain(new[] { "Settings", "Launch", "Exit" });
+        tray.ContextMenuActions.Should().Contain(new[] { "Settings", "Launch Roblox", "Exit" });
 
         tray.MinimizeToTray();
         tray.IsWindowVisible.Should().BeFalse();
@@ -225,7 +241,7 @@ public sealed class Scenario6_SettingsAndLifecycleTests
         stateMgr.Load();
 
         var accountStore = new DpapiAccountStore(paths.AccountsFile);
-        var mainVm = new MainWindowViewModel(settingsMgr.Prop, accountStore);
+        using var mainVm = new MainWindowViewModel(settingsMgr.Prop, accountStore: accountStore, paths: paths);
 
         var editorVm = new FastFlagEditorViewModel();
         editorVm.AddFlag("FFlagKeepSafe", "True");
@@ -235,7 +251,7 @@ public sealed class Scenario6_SettingsAndLifecycleTests
         // Assert
         loadErrors.Should().Be(2);
         settingsMgr.Prop.BootstrapperTitle.Should().Be("BaBaBooeyStrap");
-        mainVm.Accounts.Should().BeEmpty();
+        mainVm.AccountManagement.Accounts.Should().BeEmpty();
         malformedImportAccepted.Should().BeFalse();
         editorVm.Flags.Should().ContainSingle(f => f.Name == "FFlagKeepSafe");
 

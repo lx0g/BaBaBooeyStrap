@@ -4,6 +4,9 @@ using BaBaBooeyStrap.Tests.Mocks;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
+[Trait("Tier", "Tier1")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F08")]
 public sealed class Bootstrapper_ModsEngineTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;

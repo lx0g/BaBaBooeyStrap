@@ -33,7 +33,8 @@
             </Grid.ColumnDefinitions>
 
             <!-- Flag Container -->
-            <Border Grid.Column="0"
+            <Border x:Name="FlagContainer"
+                    Grid.Column="0"
                     Width="40"
                     Height="28"
                     CornerRadius="4"

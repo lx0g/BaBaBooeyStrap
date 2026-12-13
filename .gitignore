@@ -32,3 +32,9 @@ dist/
 accounts.dat
 *.tmp
 *.bak
+
+## Frontend dependencies & caches
+node_modules/
+frontend/.vite/
+frontend/.vite-temp/
+*.tsbuildinfo

@@ -53,7 +53,7 @@ public class JsonManagerTests : IDisposable
         manager.Load();
 
         manager.Prop.BootstrapperTitle = "Custom BaBaBooeyStrap Title";
-        manager.Prop.Theme = Theme.Dark;
+        manager.Prop.ThemeMode = ThemeMode.Dark;
         manager.Prop.MultiInstanceLaunchDelayMs = 2500;
         manager.Prop.BootstrapperStyle = BootstrapperStyle.ByfronDialog;
         manager.Save();
@@ -63,7 +63,7 @@ public class JsonManagerTests : IDisposable
         reloaded.Load();
 
         reloaded.Prop.BootstrapperTitle.Should().Be("Custom BaBaBooeyStrap Title");
-        reloaded.Prop.Theme.Should().Be(Theme.Dark);
+        reloaded.Prop.ThemeMode.Should().Be(ThemeMode.Dark);
         reloaded.Prop.MultiInstanceLaunchDelayMs.Should().Be(2500);
         reloaded.Prop.BootstrapperStyle.Should().Be(BootstrapperStyle.ByfronDialog);
     }

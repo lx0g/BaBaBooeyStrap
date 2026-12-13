@@ -2,16 +2,21 @@ using System.Net;
 using System.Text.Json;
 using BaBaBooeyStrap.Bootstrapper.FastFlags;
 using BaBaBooeyStrap.Core.Models;
+using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.Integrations.Discord;
 using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 using Xunit;
 
 namespace BaBaBooeyStrap.Tests.Tier3_CrossFeatureCombinations;
 
+[Trait("Tier", "Tier3")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F03")]
 public sealed class CrossSubsystem_Invariants_With_AdversarialTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -44,7 +49,12 @@ public sealed class CrossSubsystem_Invariants_With_AdversarialTests : IClassFixt
 
         using var httpClient = httpHandler.ToHttpClient();
         using var authService = new RobloxAuthService(httpClient);
-        using var discordClient = new DiscordRpcClient($"nonexistent-pipe-{Guid.NewGuid():N}");
+        await using var discordClient = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = $"nonexistent-pipe-{Guid.NewGuid():N}",
+            DirectPipeConnectTimeout = TimeSpan.FromMilliseconds(200),
+            AutoReconnect = false
+        });
 
         var t1 = Task.Run(async () =>
         {
@@ -60,7 +70,7 @@ public sealed class CrossSubsystem_Invariants_With_AdversarialTests : IClassFixt
 
         var t2 = Task.Run(async () =>
         {
-            bool connected = await discordClient.ConnectAsync(TimeSpan.FromMilliseconds(200));
+            bool connected = await discordClient.ConnectAsync();
             connected.Should().BeFalse();
         });
 
@@ -110,5 +120,46 @@ public sealed class CrossSubsystem_Invariants_With_AdversarialTests : IClassFixt
         helper.MutexName.Should().StartWith(@"Local\");
         helper.EventName.Should().StartWith(@"Local\");
         _env.RootPath.Should().StartWith(Path.GetTempPath());
+    }
+
+    [Fact]
+    public async Task T3_CrossSubsystem_CrossProcessFileLockAcquireAsync_With_JsonManagerSaveAsync_PreservesSettingsIntegrity()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var mgr = new SettingsStore(sandbox.SettingsFile);
+        mgr.Prop.ThemePalette = ThemePalette.EmeraldTerminal;
+        await mgr.SaveAsync();
+
+        // 1. Holding CrossProcessFileLock.AcquireAsync on SettingsFile serializes SaveAsync until released
+        var contenderMgr = new SettingsStore(sandbox.SettingsFile);
+        await contenderMgr.LoadAsync(alertFailure: false);
+        contenderMgr.Prop.AcrylicBackgroundOpacity = 210;
+
+        Task blockedSaveTask;
+        await using (await CrossProcessFileLock.AcquireAsync(sandbox.SettingsFile))
+        {
+            blockedSaveTask = contenderMgr.SaveAsync();
+            await Task.Delay(50);
+            blockedSaveTask.IsCompleted.Should().BeFalse("SaveAsync must wait while CrossProcessFileLock.AcquireAsync holds SettingsFile");
+        }
+        await blockedSaveTask;
+
+        // 2. Concurrent JsonManager<Settings>.SaveAsync workers serialize cleanly via CrossProcessFileLock.AcquireAsync
+        var lockTasks = Enumerable.Range(0, 8).Select(async i =>
+        {
+            var localMgr = new SettingsStore(sandbox.SettingsFile);
+            await localMgr.LoadAsync(alertFailure: false);
+            localMgr.Prop.AcrylicBackgroundOpacity = (byte)(120 + i);
+            await localMgr.SaveAsync();
+        }).ToArray();
+
+        await Task.WhenAll(lockTasks);
+
+        var finalMgr = new SettingsStore(sandbox.SettingsFile);
+        await finalMgr.LoadAsync(alertFailure: false);
+        finalMgr.Prop.SettingsVersion.Should().Be(Settings.CurrentSettingsVersion);
+        finalMgr.Prop.ThemePalette.Should().Be(ThemePalette.EmeraldTerminal);
+        finalMgr.Prop.AcrylicBackgroundOpacity.Should().BeInRange(120, 127);
+        Directory.GetFiles(sandbox.Base, "*.tmp").Should().BeEmpty();
     }
 }

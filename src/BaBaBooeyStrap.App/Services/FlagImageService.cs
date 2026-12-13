@@ -5,6 +5,7 @@ using System.IO;
 using System.Net.Http;
 using System.Windows.Media.Imaging;
 using BaBaBooeyStrap.Core;
+using BaBaBooeyStrap.Core.Networking;
 using BaBaBooeyStrap.Integrations.Matchmaking;
 
 namespace BaBaBooeyStrap.App.Services;
@@ -16,15 +17,15 @@ public static class FlagImageService
 
     private static readonly ConcurrentDictionary<string, byte[]> MemoryCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, Task<byte[]?>> InFlightFetches = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly HttpClient HttpClient = new(
-        new SocketsHttpHandler
-        {
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10)
-        },
-        disposeHandler: true)
-    {
-        Timeout = TimeSpan.FromSeconds(5)
-    };
+    private static IAppHttpClientFactory? _httpClientFactory;
+
+    internal static IAppHttpClientFactory? ConfiguredHttpClientFactory => Volatile.Read(ref _httpClientFactory);
+
+    internal static void ConfigureHttpClientFactory(IAppHttpClientFactory? factory) =>
+        Interlocked.Exchange(ref _httpClientFactory, factory);
+
+    private static HttpClient CreateProbeClient() =>
+        (Volatile.Read(ref _httpClientFactory) ?? AppHttpClientFactory.Shared).CreateClient(AppHttpClientNames.Probe);
 
     private static string CacheDirectory => Path.Combine(
         Paths.Current.Base,
@@ -92,7 +93,8 @@ public static class FlagImageService
         try
         {
             string url = $"https://flagcdn.com/w40/{iso.ToLowerInvariant()}.png";
-            using var resp = await HttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None).ConfigureAwait(false);
+            using var client = CreateProbeClient();
+            using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
                 return null;
 

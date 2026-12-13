@@ -15,8 +15,9 @@
         PreviewKeyUp="Window_PreviewKeyUp"
         PreviewTextInput="Window_PreviewTextInput"
         Deactivated="Window_Deactivated">
-    <Border Margin="12"
-            CornerRadius="12"
+    <Border x:Name="CardBorder"
+            Margin="12"
+            CornerRadius="14"
             Background="#F21A1D24"
             BorderBrush="#3DFFFFFF"
             BorderThickness="1">
@@ -38,18 +39,21 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                    <TextBlock Text="{DynamicResource Str_QuickSwitcher_Title}"
+                    <TextBlock x:Name="TitleText"
+                               Text="{DynamicResource Str_QuickSwitcher_Title}"
                                Foreground="White"
                                FontSize="15"
                                FontWeight="SemiBold"
                                TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center"/>
-                    <Border CornerRadius="6"
+                    <Border x:Name="ShortcutBadge"
+                            CornerRadius="6"
                             Padding="7,2"
                             Margin="10,0,0,0"
                             Background="#24FFFFFF"
                             VerticalAlignment="Center">
-                        <TextBlock Text="1-9 · ↑↓ · Enter · Esc"
+                        <TextBlock x:Name="ShortcutText"
+                                   Text="1-9 · ↑↓ · Enter · Esc"
                                    Foreground="#CCFFFFFF"
                                    FontSize="11"
                                    FontFamily="Consolas"/>
@@ -96,22 +100,22 @@
                             <Setter.Value>
                                 <ControlTemplate TargetType="ListBoxItem">
                                     <Border x:Name="ItemCard"
-                                            CornerRadius="8"
+                                            CornerRadius="{DynamicResource QSCornerRadius}"
                                             Padding="10,8"
-                                            Background="#14FFFFFF"
-                                            BorderBrush="#22FFFFFF"
+                                            Background="{DynamicResource QSRowBg}"
+                                            BorderBrush="{DynamicResource QSRowBorder}"
                                             BorderThickness="1"
                                             Cursor="Hand">
                                         <ContentPresenter/>
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="ItemCard" Property="Background" Value="#26FFFFFF"/>
-                                            <Setter TargetName="ItemCard" Property="BorderBrush" Value="#55FFFFFF"/>
+                                            <Setter TargetName="ItemCard" Property="Background" Value="{DynamicResource QSRowHoverBg}"/>
+                                            <Setter TargetName="ItemCard" Property="BorderBrush" Value="{DynamicResource QSRowHoverBorder}"/>
                                         </Trigger>
                                         <Trigger Property="IsSelected" Value="True">
-                                            <Setter TargetName="ItemCard" Property="Background" Value="#333B82F6"/>
-                                            <Setter TargetName="ItemCard" Property="BorderBrush" Value="#FF60A5FA"/>
+                                            <Setter TargetName="ItemCard" Property="Background" Value="{DynamicResource QSRowSelBg}"/>
+                                            <Setter TargetName="ItemCard" Property="BorderBrush" Value="{DynamicResource QSRowSelBorder}"/>
                                         </Trigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
@@ -138,7 +142,7 @@
                                     VerticalAlignment="Center"
                                     Background="{Binding SlotBackground}">
                                 <TextBlock Text="{Binding SlotText}"
-                                           Foreground="White"
+                                           Foreground="{Binding SlotForeground}"
                                            FontWeight="Bold"
                                            FontSize="12.5"
                                            HorizontalAlignment="Center"
@@ -149,7 +153,7 @@
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="{Binding PrimaryTitle}"
-                                               Foreground="White"
+                                               Foreground="{Binding TitleForeground}"
                                                FontSize="13.5"
                                                FontWeight="SemiBold"
                                                TextTrimming="CharacterEllipsis"/>
@@ -166,7 +170,7 @@
                                     </Border>
                                 </StackPanel>
                                 <TextBlock Text="{Binding Subtitle}"
-                                           Foreground="#A8FFFFFF"
+                                           Foreground="{Binding SubtitleForeground}"
                                            FontSize="11.5"
                                            Margin="0,2,0,0"
                                            TextTrimming="CharacterEllipsis"/>
@@ -177,10 +181,10 @@
                                 <Border CornerRadius="5"
                                         Padding="6,2"
                                         Margin="0,0,6,0"
-                                        Background="#22FFFFFF"
+                                        Background="{Binding BadgeBackground}"
                                         VerticalAlignment="Center">
                                     <TextBlock Text="{Binding MonitorBadge}"
-                                               Foreground="#DDFFFFFF"
+                                               Foreground="{Binding TitleForeground}"
                                                FontSize="11"
                                                FontWeight="SemiBold"/>
                                 </Border>
@@ -193,8 +197,8 @@
                                         Height="26"
                                         Margin="0,0,4,0"
                                         Padding="0"
-                                        Foreground="White"
-                                        Background="#20FFFFFF"
+                                        Foreground="{Binding TitleForeground}"
+                                        Background="{Binding BadgeBackground}"
                                         BorderThickness="0"
                                         Cursor="Hand"
                                         Click="MoveMonitor_Click"/>
@@ -206,8 +210,8 @@
                                         Height="26"
                                         Margin="0,0,4,0"
                                         Padding="0"
-                                        Foreground="White"
-                                        Background="#20FFFFFF"
+                                        Foreground="{Binding TitleForeground}"
+                                        Background="{Binding BadgeBackground}"
                                         BorderThickness="0"
                                         Cursor="Hand"
                                         Click="MinimizeItem_Click"/>
@@ -241,7 +245,8 @@
                        Visibility="Collapsed"/>
 
             <!-- Footer hint -->
-            <TextBlock Grid.Row="3"
+            <TextBlock x:Name="FooterHintText"
+                       Grid.Row="3"
                        Text="{DynamicResource Str_QuickSwitcher_FooterHint}"
                        Foreground="#88FFFFFF"
                        FontSize="11"

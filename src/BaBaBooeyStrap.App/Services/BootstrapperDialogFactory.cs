@@ -26,7 +26,7 @@ public static class BootstrapperDialogFactory
         ThemeDefinition theme = XmlThemeParser.GetDefaultFluent();
         if (style == BootstrapperStyle.CustomDialog)
         {
-            string? themePath = XmlThemeParser.ResolveThemeFilePath(effectivePaths.CustomThemes, settings.SelectedCustomTheme);
+            string? themePath = XmlThemeParser.ResolveThemeFilePath(effectivePaths.CustomThemes, settings.CustomThemeName);
             if (themePath != null)
             {
                 theme = XmlThemeParser.LoadFromFile(themePath);
@@ -41,10 +41,24 @@ public static class BootstrapperDialogFactory
             IconSource = IconResolver.ResolveImageSource(settings.BootstrapperIcon, settings.BootstrapperIconCustomLocation)
         };
 
+        bool isLight = ThemeService.ResolveApplicationTheme(settings.ThemeMode) == Wpf.Ui.Appearance.ApplicationTheme.Light;
+
         return style switch
         {
-            BootstrapperStyle.FluentAeroDialog => new FluentDialog(vm, useAeroBackdrop: true),
-            BootstrapperStyle.FluentDialog => new FluentDialog(vm, useAeroBackdrop: false),
+            BootstrapperStyle.FluentAeroDialog => new FluentDialog(
+                vm,
+                useAeroBackdrop: true,
+                skin: settings.UiStyle,
+                palette: settings.ThemePalette,
+                isLight: isLight,
+                animationIntensity: settings.AnimationIntensity),
+            BootstrapperStyle.FluentDialog => new FluentDialog(
+                vm,
+                useAeroBackdrop: false,
+                skin: settings.UiStyle,
+                palette: settings.ThemePalette,
+                isLight: isLight,
+                animationIntensity: settings.AnimationIntensity),
             BootstrapperStyle.ClassicFluentDialog => new ClassicFluentDialog(vm),
             BootstrapperStyle.ByfronDialog => new ByfronDialog(vm),
             BootstrapperStyle.TerminalDialog => new TerminalDialog(vm),
@@ -54,7 +68,13 @@ public static class BootstrapperDialogFactory
             BootstrapperStyle.LegacyDialog2008 => new LegacyProgressDialog(vm, BootstrapperStyle.LegacyDialog2008),
             BootstrapperStyle.LegacyDialog2011 => new LegacyProgressDialog(vm, BootstrapperStyle.LegacyDialog2011),
             BootstrapperStyle.ProgressDialog => new LegacyProgressDialog(vm, BootstrapperStyle.ProgressDialog),
-            _ => new FluentDialog(vm, useAeroBackdrop: false)
+            _ => new FluentDialog(
+                vm,
+                useAeroBackdrop: false,
+                skin: settings.UiStyle,
+                palette: settings.ThemePalette,
+                isLight: isLight,
+                animationIntensity: settings.AnimationIntensity)
         };
     }
 }

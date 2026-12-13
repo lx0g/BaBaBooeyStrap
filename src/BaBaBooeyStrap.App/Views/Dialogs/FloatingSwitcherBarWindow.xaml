@@ -10,8 +10,9 @@
         Focusable="False"
         ResizeMode="NoResize"
         SizeToContent="WidthAndHeight">
-    <Border Margin="8"
-            CornerRadius="12"
+    <Border x:Name="CardBorder"
+            Margin="8"
+            CornerRadius="14"
             Padding="6,5"
             Background="#EB181C24"
             BorderBrush="#3DFFFFFF"
@@ -32,7 +33,8 @@
                     MouseMove="DragHandle_MouseMove"
                     MouseLeftButtonUp="DragHandle_MouseLeftButtonUp"
                     LostMouseCapture="DragHandle_LostMouseCapture">
-                <TextBlock Text="⋮⋮"
+                <TextBlock x:Name="DragDotsText"
+                           Text="⋮⋮"
                            Foreground="#CCFFFFFF"
                            FontSize="12"
                            FontWeight="Bold"
@@ -115,7 +117,7 @@
                            VerticalAlignment="Center"
                            Visibility="Collapsed"/>
 
-                <Border Width="1" Height="18" Background="#2FFFFFFF" Margin="2,0,6,0" VerticalAlignment="Center"/>
+                <Border x:Name="DividerLine" Width="1" Height="18" Background="#2FFFFFFF" Margin="2,0,6,0" VerticalAlignment="Center"/>
 
                 <!-- Quick Tools -->
                 <Button x:Name="QuickSwitcherBtn"

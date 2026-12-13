@@ -4,8 +4,13 @@ namespace BaBaBooeyStrap.Integrations.Discord;
 
 public sealed class DiscordRpcOptions
 {
-    public string ClientId { get; init; } = "1005469189907173486";
+    public const string DefaultClientId = "1310479853992345600";
+
+    public string ClientId { get; init; } = DefaultClientId;
+    public bool ResolveGameTitlesViaApi { get; init; } = true;
     public string? PipeNameOverride { get; init; }
+
+    internal string EffectiveClientId => string.IsNullOrWhiteSpace(ClientId) ? DefaultClientId : ClientId.Trim();
     public string PipeNamePrefix { get; init; } = "discord-ipc";
     public int PipeScanStart { get; init; } = 0;
     public int PipeScanEnd { get; init; } = 9;

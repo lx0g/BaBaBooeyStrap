@@ -260,4 +260,24 @@ public sealed class LaunchGateTests
 
         await Task.WhenAll(tasks);
     }
+
+    [Fact]
+    public async Task VerifyLaunchReadinessAsync_AndEnsureMutexOwnershipAsync_HandleNoHoldAndRecovery()
+    {
+        using var helper = new ParameterizedMutexTestHelper("AsyncGate");
+        await using var controller = new WindowsMultiInstanceController(helper.MutexName, helper.EventName);
+        ILaunchGate gate = new LaunchGate(controller);
+
+        bool ensured = await gate.EnsureMutexOwnershipAsync();
+        ensured.Should().BeTrue();
+        controller.GetStatus().OwnsMutex.Should().BeTrue();
+
+        var ready = await gate.VerifyLaunchReadinessAsync(multiInstanceEnabled: true, noHoldRequested: false);
+        ready.CanLaunch.Should().BeTrue();
+
+        var noHold = await gate.VerifyLaunchReadinessAsync(multiInstanceEnabled: true, noHoldRequested: true);
+        noHold.CanLaunch.Should().BeTrue();
+        controller.GetStatus().Enabled.Should().BeFalse();
+        controller.GetStatus().OwnsMutex.Should().BeFalse();
+    }
 }

@@ -24,6 +24,7 @@ public sealed class GlobalSettingsGuardState
 
 public interface IGlobalSettingsGuard : IDisposable
 {
+    bool IsLaunchInProgress => false;
     bool IsProtectionActive { get; }
     bool IsPrimaryAccountActive => false;
     IReadOnlyCollection<int> ProtectedPids { get; }
@@ -71,6 +72,8 @@ public sealed class GlobalSettingsGuard : IGlobalSettingsGuard
         _customRunningPidsProvider = getRunningRobloxPids;
         _logger = logger ?? Logger.Current;
     }
+
+    public bool IsLaunchInProgress => Volatile.Read(ref _activeSessionCount) != 0;
 
     public bool IsProtectionActive
     {

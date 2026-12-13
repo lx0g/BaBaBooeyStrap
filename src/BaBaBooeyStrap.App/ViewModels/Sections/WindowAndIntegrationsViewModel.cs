@@ -39,6 +39,7 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
         Action<string, object?[]> setLocalizedStatus)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        NormalizeMotionSettings();
         _paths = paths ?? throw new ArgumentNullException(nameof(paths));
         _setLocalizedStatus = setLocalizedStatus ?? throw new ArgumentNullException(nameof(setLocalizedStatus));
 
@@ -48,9 +49,14 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
     }
 
     public event EventHandler<Theme>? ThemeChanged;
+    public event EventHandler<ThemeMode>? ThemeModeChanged;
+    public event EventHandler<UiStyle>? UiStyleChanged;
     public event EventHandler<AppLanguage>? LanguageChanged;
 
     public IReadOnlyList<Theme> AvailableThemes { get; } = Enum.GetValues<Theme>();
+    public IReadOnlyList<ThemeMode> AvailableThemeModes { get; } = Enum.GetValues<ThemeMode>();
+    public IReadOnlyList<UiStyle> AvailableUiStyles { get; } = Enum.GetValues<UiStyle>();
+    public IReadOnlyList<AnimationIntensity> AvailableAnimationIntensities { get; } = Enum.GetValues<AnimationIntensity>();
     public IReadOnlyList<AppLanguage> AvailableLanguages { get; } = Enum.GetValues<AppLanguage>();
     public IReadOnlyList<BootstrapperStyle> AvailableBootstrapperStyles { get; } = Enum.GetValues<BootstrapperStyle>();
     public IReadOnlyList<BootstrapperIcon> AvailableBootstrapperIcons { get; } = Enum.GetValues<BootstrapperIcon>();
@@ -60,16 +66,94 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
     public ObservableCollection<string> AvailableCustomThemes { get; } = new();
 
     // --- Window & Appearance ---
-    public Theme CurrentTheme
+    public IReadOnlyList<ThemePalette> AvailablePalettes { get; } = Enum.GetValues<ThemePalette>();
+
+    public ThemePalette CurrentPalette
     {
-        get => _settings.Theme;
+        get => _settings.ThemePalette;
+        set => SetModelProperty(_settings.ThemePalette, value, v => _settings.ThemePalette = v);
+    }
+
+    public UiStyle CurrentUiStyle
+    {
+        get => _settings.UiStyle;
         set
         {
-            if (SetModelProperty(_settings.Theme, value, v => _settings.Theme = v))
+            if (SetModelProperty(_settings.UiStyle, value, v => _settings.UiStyle = v))
             {
-                ThemeChanged?.Invoke(this, value);
+                UiStyleChanged?.Invoke(this, value);
             }
         }
+    }
+
+    private void NormalizeMotionSettings()
+    {
+        if (_settings.ReducedMotion && _settings.AnimationIntensity != AnimationIntensity.Reduced)
+        {
+            _settings.AnimationIntensity = AnimationIntensity.Reduced;
+        }
+        else if (_settings.AnimationIntensity == AnimationIntensity.Reduced && !_settings.ReducedMotion)
+        {
+            _settings.ReducedMotion = true;
+        }
+    }
+
+    public AnimationIntensity CurrentAnimationIntensity
+    {
+        get => _settings.AnimationIntensity;
+        set
+        {
+            if (SetModelProperty(_settings.AnimationIntensity, value, v => _settings.AnimationIntensity = v))
+            {
+                bool nextReduced = value == AnimationIntensity.Reduced;
+                if (_settings.ReducedMotion != nextReduced)
+                {
+                    _settings.ReducedMotion = nextReduced;
+                    OnPropertyChanged(nameof(ReducedMotion));
+                }
+            }
+        }
+    }
+
+    public bool ReducedMotion
+    {
+        get => _settings.ReducedMotion;
+        set
+        {
+            if (SetModelProperty(_settings.ReducedMotion, value, v => _settings.ReducedMotion = v))
+            {
+                var targetIntensity = value
+                    ? AnimationIntensity.Reduced
+                    : (_settings.AnimationIntensity == AnimationIntensity.Reduced
+                        ? AnimationIntensity.Showcase
+                        : _settings.AnimationIntensity);
+                if (_settings.AnimationIntensity != targetIntensity)
+                {
+                    _settings.AnimationIntensity = targetIntensity;
+                    OnPropertyChanged(nameof(CurrentAnimationIntensity));
+                }
+            }
+        }
+    }
+
+    public ThemeMode CurrentThemeMode
+    {
+        get => _settings.ThemeMode;
+        set
+        {
+            if (SetModelProperty(_settings.ThemeMode, value, v => _settings.ThemeMode = v))
+            {
+                OnPropertyChanged(nameof(CurrentTheme));
+                ThemeModeChanged?.Invoke(this, value);
+                ThemeChanged?.Invoke(this, ThemeService.ToLegacyTheme(value));
+            }
+        }
+    }
+
+    public Theme CurrentTheme
+    {
+        get => ThemeService.ToLegacyTheme(_settings.ThemeMode);
+        set => CurrentThemeMode = ThemeService.ToThemeMode(value);
     }
 
     public AppLanguage CurrentLanguage
@@ -171,16 +255,23 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
 
     public bool HasCustomIconPreview => _customIconPreviewImage != null;
 
-    public string? SelectedCustomTheme
+    public string? CustomThemeName
     {
-        get => _settings.SelectedCustomTheme;
+        get => _settings.CustomThemeName;
         set
         {
-            if (SetModelProperty(_settings.SelectedCustomTheme, value, v => _settings.SelectedCustomTheme = v))
+            if (SetModelProperty(_settings.CustomThemeName, value, v => _settings.CustomThemeName = v))
             {
+                OnPropertyChanged(nameof(SelectedCustomTheme));
                 UpdatePreviewTheme();
             }
         }
+    }
+
+    public string? SelectedCustomTheme
+    {
+        get => CustomThemeName;
+        set => CustomThemeName = value;
     }
 
     public ThemeDefinition PreviewTheme
@@ -282,6 +373,12 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
 
     public bool IsDiscordRpcSubOptionsEnabled => EnableActivityTracking && UseDiscordRichPresence;
 
+    public string DiscordClientId
+    {
+        get => _settings.DiscordClientId;
+        set => SetModelProperty(_settings.DiscordClientId, value ?? string.Empty, v => _settings.DiscordClientId = v);
+    }
+
     public DiscordRPCStatusDisplay RichPresenceStatusDisplayType { get => _settings.RichPresenceStatusDisplayType; set => SetModelProperty(_settings.RichPresenceStatusDisplayType, value, v => _settings.RichPresenceStatusDisplayType = v); }
     public bool HideRPCButtons { get => _settings.HideRPCButtons; set => SetModelProperty(_settings.HideRPCButtons, value, v => _settings.HideRPCButtons = v); }
     public bool ShowAccountOnRichPresence { get => _settings.ShowAccountOnRichPresence; set => SetModelProperty(_settings.ShowAccountOnRichPresence, value, v => _settings.ShowAccountOnRichPresence = v); }
@@ -377,7 +474,13 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
 
     public void RefreshFromSettings()
     {
+        NormalizeMotionSettings();
+        OnPropertyChanged(nameof(CurrentThemeMode));
         OnPropertyChanged(nameof(CurrentTheme));
+        OnPropertyChanged(nameof(CurrentPalette));
+        OnPropertyChanged(nameof(CurrentUiStyle));
+        OnPropertyChanged(nameof(CurrentAnimationIntensity));
+        OnPropertyChanged(nameof(ReducedMotion));
         OnPropertyChanged(nameof(CurrentLanguage));
         OnPropertyChanged(nameof(AcrylicBackgroundOpacity));
         OnPropertyChanged(nameof(UseAcrylicBackground));
@@ -391,12 +494,14 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(IsCustomRobloxIconSelected));
         OnPropertyChanged(nameof(RobloxTitle));
         OnPropertyChanged(nameof(RobloxIconCustomLocation));
+        OnPropertyChanged(nameof(CustomThemeName));
         OnPropertyChanged(nameof(SelectedCustomTheme));
         OnPropertyChanged(nameof(EnableWindowManipulation));
         OnPropertyChanged(nameof(FakeBorderlessFullscreen));
         OnPropertyChanged(nameof(EnableActivityTracking));
         OnPropertyChanged(nameof(UseDiscordRichPresence));
         OnPropertyChanged(nameof(IsDiscordRpcSubOptionsEnabled));
+        OnPropertyChanged(nameof(DiscordClientId));
         OnPropertyChanged(nameof(RichPresenceStatusDisplayType));
         OnPropertyChanged(nameof(HideRPCButtons));
         OnPropertyChanged(nameof(ShowAccountOnRichPresence));
@@ -412,7 +517,8 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(CustomIntegrations));
 
         LocalizationService.Instance.ApplyLanguage(_settings.Language);
-        ThemeChanged?.Invoke(this, _settings.Theme);
+        ThemeModeChanged?.Invoke(this, _settings.ThemeMode);
+        ThemeChanged?.Invoke(this, ThemeService.ToLegacyTheme(_settings.ThemeMode));
         RefreshCustomThemes();
         RefreshCustomIconState();
         RefreshCustomRobloxIconState();
@@ -430,7 +536,7 @@ public sealed class WindowAndIntegrationsViewModel : ViewModelBase, IDisposable
 
     private void UpdatePreviewTheme()
     {
-        string? path = XmlThemeParser.ResolveThemeFilePath(_paths.CustomThemes, _settings.SelectedCustomTheme);
+        string? path = XmlThemeParser.ResolveThemeFilePath(_paths.CustomThemes, _settings.CustomThemeName);
         PreviewTheme = path != null ? XmlThemeParser.LoadFromFile(path) : XmlThemeParser.GetDefaultFluent();
     }
 

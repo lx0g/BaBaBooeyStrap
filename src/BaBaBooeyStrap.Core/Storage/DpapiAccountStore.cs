@@ -41,11 +41,27 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
         return LoadAllUnlocked(out _);
     }
 
+    public async Task<IReadOnlyList<RobloxAccount>> LoadAllAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+        var (accounts, _) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+        return accounts;
+    }
+
     public void SaveAll(IEnumerable<RobloxAccount> accounts)
     {
         ArgumentNullException.ThrowIfNull(accounts);
         using var _ = CrossProcessFileLock.Acquire(FilePath);
         SaveAllUnlocked(accounts.ToList());
+    }
+
+    public async Task SaveAllAsync(IEnumerable<RobloxAccount> accounts, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(accounts);
+        ct.ThrowIfCancellationRequested();
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+        await SaveAllUnlockedAsync(accounts.ToList(), ct).ConfigureAwait(false);
     }
 
     public RobloxAccount Upsert(RobloxAccount account)
@@ -60,28 +76,27 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
                 $"Refusing to modify account store because existing store '{FilePath}' failed to load: {LastLoadError}");
         }
 
-        if (account.IsPrimary)
-        {
-            foreach (var existing in list)
-            {
-                if (existing.Id != account.Id && !(account.UserId > 0 && existing.UserId == account.UserId))
-                {
-                    existing.IsPrimary = false;
-                }
-            }
-        }
-
-        int idx = list.FindIndex(a => a.Id == account.Id || (account.UserId > 0 && a.UserId == account.UserId));
-        if (idx >= 0)
-        {
-            list[idx] = account;
-        }
-        else
-        {
-            list.Add(account);
-        }
-
+        ApplyUpsert(list, account);
         SaveAllUnlocked(list);
+        return account;
+    }
+
+    public async Task<RobloxAccount> UpsertAsync(RobloxAccount account, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        ct.ThrowIfCancellationRequested();
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+
+        var (loaded, hadCorruptError) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+        if (hadCorruptError)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to modify account store because existing store '{FilePath}' failed to load: {LastLoadError}");
+        }
+
+        var list = loaded.ToList();
+        ApplyUpsert(list, account);
+        await SaveAllUnlockedAsync(list, ct).ConfigureAwait(false);
         return account;
     }
 
@@ -105,36 +120,49 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
         return true;
     }
 
+    public async Task<bool> UpdateLastLaunchedAtAsync(Guid id, DateTimeOffset timestamp, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+        var (loaded, hadCorruptError) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+        if (hadCorruptError)
+        {
+            return false;
+        }
+
+        var list = loaded.ToList();
+        int idx = list.FindIndex(a => a.Id == id);
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        list[idx].LastLaunchedAt = timestamp;
+        await SaveAllUnlockedAsync(list, ct).ConfigureAwait(false);
+        return true;
+    }
+
     public RobloxAccount? GetById(Guid id)
     {
         using var fileLock = CrossProcessFileLock.Acquire(FilePath);
         return LoadAllUnlocked(out _).FirstOrDefault(a => a.Id == id);
     }
 
+    public async Task<RobloxAccount?> GetByIdAsync(Guid id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+        var (loaded, _) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+        return loaded.FirstOrDefault(a => a.Id == id);
+    }
+
     public RobloxAccount? GetMetadataByUserId(long userId)
     {
         if (userId <= 0) return null;
 
-        try
+        if (TryGetCachedMetadata(userId, out var cachedResult, out bool cacheHit) && cacheHit)
         {
-            var info = new FileInfo(FilePath);
-            if (!info.Exists) return null;
-
-            long nowTicks = Environment.TickCount64;
-            lock (_cacheLock)
-            {
-                if (_metadataCache != null &&
-                    _cachedWriteTimeUtc == info.LastWriteTimeUtc &&
-                    _cachedFileLength == info.Length &&
-                    nowTicks - _cachedAtTicks < 2000)
-                {
-                    return _metadataCache.TryGetValue(userId, out var cached) ? CloneMetadata(cached) : null;
-                }
-            }
-        }
-        catch
-        {
-            return null;
+            return cachedResult;
         }
 
         IReadOnlyList<RobloxAccount> accounts;
@@ -149,6 +177,120 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
             return null;
         }
 
+        var map = BuildAndStoreMetadataCache(accounts);
+        return map.TryGetValue(userId, out var found) ? CloneMetadata(found) : null;
+    }
+
+    public async Task<RobloxAccount?> GetMetadataByUserIdAsync(long userId, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (userId <= 0) return null;
+
+        if (TryGetCachedMetadata(userId, out var cachedResult, out bool cacheHit) && cacheHit)
+        {
+            return cachedResult;
+        }
+
+        IReadOnlyList<RobloxAccount> accounts;
+        try
+        {
+            await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+            var (loaded, hadCorruptError) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+            if (hadCorruptError) return null;
+            accounts = loaded;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+
+        var map = BuildAndStoreMetadataCache(accounts);
+        return map.TryGetValue(userId, out var found) ? CloneMetadata(found) : null;
+    }
+
+    public bool Delete(Guid id)
+    {
+        using var _ = CrossProcessFileLock.Acquire(FilePath);
+
+        var list = LoadAllUnlocked(out bool hadCorruptError).ToList();
+        if (hadCorruptError)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to delete from account store because existing store '{FilePath}' failed to load: {LastLoadError}");
+        }
+
+        bool removed = list.RemoveAll(a => a.Id == id) > 0;
+        if (removed)
+        {
+            SaveAllUnlocked(list);
+        }
+        return removed;
+    }
+
+    public async Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+
+        var (loaded, hadCorruptError) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+        if (hadCorruptError)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to delete from account store because existing store '{FilePath}' failed to load: {LastLoadError}");
+        }
+
+        var list = loaded.ToList();
+        bool removed = list.RemoveAll(a => a.Id == id) > 0;
+        if (removed)
+        {
+            await SaveAllUnlockedAsync(list, ct).ConfigureAwait(false);
+        }
+        return removed;
+    }
+
+    private bool TryGetCachedMetadata(long userId, out RobloxAccount? account, out bool cacheHit)
+    {
+        account = null;
+        cacheHit = false;
+        try
+        {
+            var info = new FileInfo(FilePath);
+            if (!info.Exists)
+            {
+                cacheHit = true;
+                return true;
+            }
+
+            long nowTicks = Environment.TickCount64;
+            lock (_cacheLock)
+            {
+                if (_metadataCache != null &&
+                    _cachedWriteTimeUtc == info.LastWriteTimeUtc &&
+                    _cachedFileLength == info.Length &&
+                    nowTicks - _cachedAtTicks < 2000)
+                {
+                    account = _metadataCache.TryGetValue(userId, out var cached) ? CloneMetadata(cached) : null;
+                    cacheHit = true;
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            account = null;
+            cacheHit = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    private Dictionary<long, RobloxAccount> BuildAndStoreMetadataCache(IReadOnlyList<RobloxAccount> accounts)
+    {
         var map = new Dictionary<long, RobloxAccount>();
         foreach (var acc in accounts)
         {
@@ -171,26 +313,31 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
         }
         catch { }
 
-        return map.TryGetValue(userId, out var found) ? CloneMetadata(found) : null;
+        return map;
     }
 
-    public bool Delete(Guid id)
+    private static void ApplyUpsert(List<RobloxAccount> list, RobloxAccount account)
     {
-        using var _ = CrossProcessFileLock.Acquire(FilePath);
-
-        var list = LoadAllUnlocked(out bool hadCorruptError).ToList();
-        if (hadCorruptError)
+        if (account.IsPrimary)
         {
-            throw new InvalidOperationException(
-                $"Refusing to delete from account store because existing store '{FilePath}' failed to load: {LastLoadError}");
+            foreach (var existing in list)
+            {
+                if (existing.Id != account.Id && !(account.UserId > 0 && existing.UserId == account.UserId))
+                {
+                    existing.IsPrimary = false;
+                }
+            }
         }
 
-        bool removed = list.RemoveAll(a => a.Id == id) > 0;
-        if (removed)
+        int idx = list.FindIndex(a => a.Id == account.Id || (account.UserId > 0 && a.UserId == account.UserId));
+        if (idx >= 0)
         {
-            SaveAllUnlocked(list);
+            list[idx] = account;
         }
-        return removed;
+        else
+        {
+            list.Add(account);
+        }
     }
 
     private IReadOnlyList<RobloxAccount> LoadAllUnlocked(out bool hadCorruptError)
@@ -228,10 +375,59 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
             catch (IOException) when (retries > 0)
             {
                 retries--;
-                Thread.Sleep(15);
+                CrossProcessFileLock.WaitSync(15 + Random.Shared.Next(0, 10));
             }
         }
 
+        return DecryptAndDeserialize(bytes, out hadCorruptError);
+    }
+
+    private async Task<(IReadOnlyList<RobloxAccount> Accounts, bool HadCorruptError)> LoadAllUnlockedAsync(CancellationToken ct)
+    {
+        if (!File.Exists(FilePath)) return ([], false);
+
+        byte[] bytes;
+        int retries = 10;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (!File.Exists(FilePath)) return ([], false);
+                await using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous);
+                if (stream.Length > MaxStoreFileBytes)
+                {
+                    throw new InvalidDataException($"Account store exceeds maximum allowed size ({stream.Length} bytes).");
+                }
+                int expectedLen = (int)stream.Length;
+                bytes = new byte[expectedLen];
+                int totalRead = 0;
+                while (totalRead < bytes.Length)
+                {
+                    int read = await stream.ReadAsync(bytes.AsMemory(totalRead, bytes.Length - totalRead), ct).ConfigureAwait(false);
+                    if (read == 0) break;
+                    totalRead += read;
+                }
+                if (totalRead < bytes.Length)
+                {
+                    Array.Resize(ref bytes, totalRead);
+                }
+                break;
+            }
+            catch (IOException) when (retries > 0)
+            {
+                retries--;
+                await Task.Delay(15 + Random.Shared.Next(0, 10), ct).ConfigureAwait(false);
+            }
+        }
+
+        var accounts = DecryptAndDeserialize(bytes, out bool hadCorruptError);
+        return (accounts, hadCorruptError);
+    }
+
+    private IReadOnlyList<RobloxAccount> DecryptAndDeserialize(byte[] bytes, out bool hadCorruptError)
+    {
+        hadCorruptError = false;
         if (bytes.Length == 0) return [];
 
         byte[]? plainBytes = null;
@@ -273,17 +469,7 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
 
     private void SaveAllUnlocked(List<RobloxAccount> accounts)
     {
-        string json = JsonSerializer.Serialize(accounts, JsonOptions);
-        byte[] plainBytes = Encoding.UTF8.GetBytes(json);
-        byte[] encryptedBytes;
-        try
-        {
-            encryptedBytes = ProtectedData.Protect(plainBytes, AppEntropy, DataProtectionScope.CurrentUser);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plainBytes);
-        }
+        byte[] encryptedBytes = ProtectAccounts(accounts);
 
         CrossProcessFileLock.AtomicWrite(FilePath, tempPath =>
         {
@@ -295,6 +481,40 @@ public sealed class DpapiAccountStore : IDpapiAccountStore
         lock (_cacheLock)
         {
             _metadataCache = null;
+        }
+    }
+
+    private async Task SaveAllUnlockedAsync(List<RobloxAccount> accounts, CancellationToken ct)
+    {
+        byte[] encryptedBytes = ProtectAccounts(accounts);
+
+        await CrossProcessFileLock.AtomicWriteAsync(
+            FilePath,
+            async (tempPath, innerCt) =>
+            {
+                await File.WriteAllBytesAsync(tempPath, encryptedBytes, innerCt).ConfigureAwait(false);
+                TryApplyCurrentUserAcl(tempPath);
+            },
+            ct: ct).ConfigureAwait(false);
+        TryApplyCurrentUserAcl(FilePath);
+
+        lock (_cacheLock)
+        {
+            _metadataCache = null;
+        }
+    }
+
+    private static byte[] ProtectAccounts(List<RobloxAccount> accounts)
+    {
+        string json = JsonSerializer.Serialize(accounts, JsonOptions);
+        byte[] plainBytes = Encoding.UTF8.GetBytes(json);
+        try
+        {
+            return ProtectedData.Protect(plainBytes, AppEntropy, DataProtectionScope.CurrentUser);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plainBytes);
         }
     }
 

@@ -10,6 +10,7 @@ using BaBaBooeyStrap.Integrations.Window;
 using Brush = System.Windows.Media.Brush;
 using Brushes = System.Windows.Media.Brushes;
 using Color = System.Windows.Media.Color;
+using FontFamily = System.Windows.Media.FontFamily;
 
 namespace BaBaBooeyStrap.App.Views.Dialogs;
 
@@ -17,23 +18,20 @@ public partial class QuickSwitcherWindow : Window
 {
     private sealed class SwitcherRowItem
     {
-        private static readonly Brush FocusedSlotBrush = FreezeBrush(Color.FromRgb(0x25, 0x63, 0xEB));
-        private static readonly Brush NormalSlotBrush = FreezeBrush(Color.FromArgb(0x45, 0xFF, 0xFF, 0xFF));
-
-        private static Brush FreezeBrush(Color color)
-        {
-            var brush = new SolidColorBrush(color);
-            brush.Freeze();
-            return brush;
-        }
-
         public required RunningRobloxInstance Instance { get; init; }
+        public required UiSkinPaletteTokens Tokens { get; init; }
         public int ProcessId => Instance.ProcessId;
         public int SlotIndex => Instance.SlotIndex;
         public string SlotText => $"#{Instance.SlotIndex}";
         public string PrimaryTitle => Instance.EffectiveLabel;
         public string MonitorBadge => Instance.MonitorBadge;
-        public Brush SlotBackground => Instance.IsFocused ? FocusedSlotBrush : NormalSlotBrush;
+        public Brush SlotBackground => Instance.IsFocused
+            ? Tokens.AccentBrush
+            : UiSkinVisualTokens.FreezeAlpha(Tokens.TextPrimaryColor, Tokens.IsLight ? (byte)28 : (byte)45);
+        public Brush SlotForeground => Instance.IsFocused ? Tokens.InkBrush : Tokens.TextPrimaryBrush;
+        public Brush TitleForeground => Tokens.TextPrimaryBrush;
+        public Brush SubtitleForeground => Tokens.TextMutedBrush;
+        public Brush BadgeBackground => UiSkinVisualTokens.FreezeAlpha(Tokens.TextPrimaryColor, Tokens.IsLight ? (byte)20 : (byte)32);
         public Visibility FocusedVisibility => Instance.IsFocused ? Visibility.Visible : Visibility.Collapsed;
         public Visibility MoveMonitorVisibility { get; init; }
         public string Subtitle
@@ -86,6 +84,7 @@ public partial class QuickSwitcherWindow : Window
         _onTileAll = onTileAll ?? throw new ArgumentNullException(nameof(onTileAll));
 
         InitializeComponent();
+        ApplySkinTokens();
 
         _digitReleaseFallbackTimer = new DispatcherTimer
         {
@@ -116,6 +115,7 @@ public partial class QuickSwitcherWindow : Window
         ClearPendingDigitActivation();
         _monitorCount = Math.Max(1, monitorCount);
         _allInstances = instances.ToList();
+        ApplySkinTokens();
 
         _suppressDeactivateHide = true;
         try
@@ -196,6 +196,39 @@ public partial class QuickSwitcherWindow : Window
             User32.SWP_NOSIZE | User32.SWP_SHOWWINDOW);
     }
 
+    private UiSkinPaletteTokens _activeTokens = UiSkinVisualTokens.ResolveCurrent(surfaceAlpha: 245);
+
+    private void ApplySkinTokens()
+    {
+        var tokens = UiSkinVisualTokens.ResolveCurrent(surfaceAlpha: 245);
+        _activeTokens = tokens;
+
+        CardBorder.Background = tokens.SurfaceBrush;
+        CardBorder.BorderBrush = tokens.BorderBrush;
+        CardBorder.BorderThickness = new Thickness(tokens.BorderThickness);
+        CardBorder.CornerRadius = new CornerRadius(tokens.CornerRadius);
+
+        TitleText.FontFamily = new FontFamily(tokens.DisplayFontFamily);
+        TitleText.Foreground = tokens.TextPrimaryBrush;
+        ShortcutBadge.Background = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, tokens.IsLight ? (byte)18 : (byte)28);
+        ShortcutText.Foreground = tokens.TextMutedBrush;
+
+        TileButton.Foreground = tokens.TextPrimaryBrush;
+        TileButton.Background = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, tokens.IsLight ? (byte)20 : (byte)32);
+        TileButton.BorderBrush = tokens.BorderBrush;
+
+        EmptyStateText.Foreground = tokens.TextMutedBrush;
+        FooterHintText.Foreground = tokens.TextMutedBrush;
+
+        Resources["QSCornerRadius"] = new CornerRadius(Math.Max(4, tokens.CornerRadius * 0.55));
+        Resources["QSRowBg"] = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, tokens.IsLight ? (byte)10 : (byte)18);
+        Resources["QSRowBorder"] = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, tokens.IsLight ? (byte)22 : (byte)32);
+        Resources["QSRowHoverBg"] = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, tokens.IsLight ? (byte)20 : (byte)34);
+        Resources["QSRowHoverBorder"] = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, tokens.IsLight ? (byte)45 : (byte)75);
+        Resources["QSRowSelBg"] = UiSkinVisualTokens.FreezeAlpha(tokens.AccentColor, tokens.IsLight ? (byte)30 : (byte)46);
+        Resources["QSRowSelBorder"] = tokens.AccentBrush;
+    }
+
     private void ApplyFilter()
     {
         string query = SearchBox.Text?.Trim() ?? string.Empty;
@@ -210,6 +243,7 @@ public partial class QuickSwitcherWindow : Window
         var rows = filtered.Select(i => new SwitcherRowItem
         {
             Instance = i,
+            Tokens = _activeTokens,
             MoveMonitorVisibility = _monitorCount > 1 ? Visibility.Visible : Visibility.Collapsed
         }).ToList();
 

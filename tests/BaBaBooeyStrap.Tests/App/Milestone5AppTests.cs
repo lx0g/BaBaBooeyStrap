@@ -12,6 +12,7 @@ using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 using Xunit;
 
@@ -165,16 +166,15 @@ public sealed class Milestone5AppTests : IDisposable
         var vm = new MainWindowViewModel(settings, accountStore, paths: new PathProvider(_tempDir));
 
         vm.NavigationTabs.Should().Equal(
-            "Accounts", "FastFlags", "Mods", "Appearance", "Behaviour",
-            "Channel", "Global Settings", "Shortcuts", "About");
+            "Home", "Accounts", "Studio", "Companion", "Settings");
 
         vm.AccountManagement.Accounts.Should().BeEmpty();
 
-        Theme? changedTo = null;
-        vm.WindowIntegrations.ThemeChanged += (_, t) => changedTo = t;
-        vm.WindowIntegrations.CurrentTheme = Theme.Dark;
-        changedTo.Should().Be(Theme.Dark);
-        settings.Theme.Should().Be(Theme.Dark);
+        ThemeMode? changedTo = null;
+        vm.WindowIntegrations.ThemeModeChanged += (_, t) => changedTo = t;
+        vm.WindowIntegrations.CurrentThemeMode = ThemeMode.Dark;
+        changedTo.Should().Be(ThemeMode.Dark);
+        settings.ThemeMode.Should().Be(ThemeMode.Dark);
 
         vm.WindowIntegrations.UseAcrylicBackground = true;
         vm.WindowIntegrations.AcrylicBackgroundOpacity = 200;
@@ -421,11 +421,15 @@ public sealed class Milestone5AppTests : IDisposable
     }
 
     [Fact]
-    public void Repro_MainWindowNavigation_ToAccountsPage()
+    public async Task Repro_MainWindowShell_ReflectsAccountsTargetModeInBridgeState()
     {
         Exception? threadEx = null;
-        var thread = new Thread(() =>
+        string? rpcAfterFollow = null;
+        string? rpcAfterGameServer = null;
+
+        await StaWpfRunner.RunAsync(async () =>
         {
+            BaBaBooeyStrap.App.Views.MainWindow? window = null;
             try
             {
                 _ = System.IO.Packaging.PackUriHelper.UriSchemePack;
@@ -434,34 +438,41 @@ public sealed class Milestone5AppTests : IDisposable
                 var stateMgr = new JsonManager<State>(paths.StateFile);
                 var vm = new MainWindowViewModel(settingsMgr.Prop, paths: paths, stateManager: stateMgr);
 
-                var page1 = new BaBaBooeyStrap.App.Views.Pages.AccountsPage { DataContext = vm };
-                page1.Measure(new System.Windows.Size(1120, 740));
-                page1.Arrange(new System.Windows.Rect(0, 0, 1120, 740));
-                page1.UpdateLayout();
-
-                var page2 = new BaBaBooeyStrap.App.Views.Pages.AccountsPage { DataContext = vm };
-                page2.Measure(new System.Windows.Size(1120, 740));
-                page2.Arrange(new System.Windows.Rect(0, 0, 1120, 740));
-                page2.UpdateLayout();
+                window = new BaBaBooeyStrap.App.Views.MainWindow(vm, settingsMgr, stateMgr, paths: paths, skipWebViewInit: true)
+                {
+                    Width = 1120,
+                    Height = 740,
+                    Left = -8000,
+                    Top = -8000,
+                    ShowActivated = false,
+                    ShowInTaskbar = false
+                };
+                window.Show();
+                StaWpfRunner.PumpDispatcher();
 
                 vm.AccountManagement.IsFollowUserTargetMode = true;
-                page2.UpdateLayout();
+                rpcAfterFollow = await window.Bridge.HandleMessageAsync("""{"id":"1","method":"app.getState"}""");
+
                 vm.AccountManagement.IsGameServerTargetMode = true;
-                page2.UpdateLayout();
                 vm.AccountManagement.TargetModeSelectedIndex = 1;
                 vm.AccountManagement.IsFollowUserTargetMode.Should().BeTrue();
                 vm.AccountManagement.TargetModeSelectedIndex = 0;
                 vm.AccountManagement.IsGameServerTargetMode.Should().BeTrue();
+                rpcAfterGameServer = await window.Bridge.HandleMessageAsync("""{"id":"2","method":"app.getState"}""");
             }
             catch (Exception ex)
             {
                 threadEx = ex;
             }
+            finally
+            {
+                window?.ForceClose();
+            }
         });
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join(TimeSpan.FromSeconds(15));
+
         threadEx.Should().BeNull();
+        rpcAfterFollow.Should().Contain("\"isFollowUserTargetMode\":true");
+        rpcAfterGameServer.Should().Contain("\"isFollowUserTargetMode\":false");
     }
 
     [Fact]
@@ -474,7 +485,23 @@ public sealed class Milestone5AppTests : IDisposable
         using var secondary = new SingleInstanceIpc(mutexName, pipeName);
 
         primary.TryAcquirePrimary().Should().BeTrue();
-        bool secondaryAcquired = await Task.Run(() => secondary.TryAcquirePrimary());
+        bool secondaryAcquired = true;
+        Exception? secondaryEx = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                secondaryAcquired = secondary.TryAcquirePrimary();
+            }
+            catch (Exception ex)
+            {
+                secondaryEx = ex;
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+        worker.Join(TimeSpan.FromSeconds(5)).Should().BeTrue();
+        secondaryEx.Should().BeNull();
         secondaryAcquired.Should().BeFalse();
 
         var receivedTcs = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);

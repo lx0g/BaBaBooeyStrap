@@ -1,74 +1,151 @@
 using System.Collections.Concurrent;
-using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-using System.Security.Cryptography;
-using System.Security.Principal;
-using System.Text;
-using BaBaBooeyStrap.Core.Interop;
-using Microsoft.Win32.SafeHandles;
+using System.Diagnostics;
 
 namespace BaBaBooeyStrap.Core.Storage;
 
 internal static class CrossProcessFileLock
 {
-    private static readonly ConcurrentDictionary<string, object> InProcessLocks = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, LockEntry> InProcessLocks = new(StringComparer.OrdinalIgnoreCase);
 
-    public static IDisposable Acquire(string filePath, TimeSpan? timeout = null)
+    public static LockScope Acquire(string filePath, TimeSpan? timeout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
 
         string fullPath = Path.GetFullPath(filePath);
-        object syncLock = InProcessLocks.GetOrAdd(fullPath, _ => new object());
+        LockEntry entry = InProcessLocks.GetOrAdd(fullPath, _ => new LockEntry());
+        int currentThreadId = Environment.CurrentManagedThreadId;
+
+        if (Volatile.Read(ref entry.SyncOwnerThreadId) == currentThreadId)
+        {
+            entry.SyncReentryCount++;
+            return new LockScope(entry, lockStream: null, isReentrant: true);
+        }
+
+        string lockFilePath = GetLockFilePath(fullPath);
+        EnsureParentDirectory(lockFilePath);
+
         TimeSpan waitTimeout = timeout ?? TimeSpan.FromSeconds(15);
-
-        bool monitorTaken = false;
-        Mutex? mutex = null;
-        bool mutexAcquired = false;
-
+        bool semaphoreTaken = false;
+        FileStream? lockStream = null;
         try
         {
-            Monitor.TryEnter(syncLock, waitTimeout, ref monitorTaken);
-            if (!monitorTaken)
+            var sw = Stopwatch.StartNew();
+            semaphoreTaken = entry.Semaphore.Wait(waitTimeout);
+            if (!semaphoreTaken)
             {
                 throw new TimeoutException($"Timed out waiting for in-process file lock on '{fullPath}'.");
             }
 
-            string mutexName = BuildMutexName(fullPath);
-            mutex = CreateCurrentUserMutex(mutexName);
-
-            try
+            int attempt = 0;
+            while (true)
             {
-                mutexAcquired = mutex.WaitOne(waitTimeout);
-            }
-            catch (AbandonedMutexException)
-            {
-                // Abandoned mutex still transfers ownership to this thread cleanly.
-                mutexAcquired = true;
+                try
+                {
+                    lockStream = new FileStream(
+                        lockFilePath,
+                        FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        bufferSize: 1,
+                        FileOptions.None);
+                    break;
+                }
+                catch (IOException) when (sw.Elapsed < waitTimeout)
+                {
+                    int remainingMs = Math.Max(1, (int)(waitTimeout - sw.Elapsed).TotalMilliseconds);
+                    int delayMs = Math.Min(remainingMs, Math.Min(50, 5 + (attempt * 5)) + Random.Shared.Next(0, 10));
+                    WaitSync(delayMs);
+                    attempt++;
+                }
+                catch (IOException ex)
+                {
+                    throw new TimeoutException($"Timed out waiting for cross-process file lock on '{fullPath}'.", ex);
+                }
             }
 
-            if (!mutexAcquired)
-            {
-                throw new TimeoutException($"Timed out waiting for cross-process file lock on '{fullPath}'.");
-            }
-
-            return new LockScope(syncLock, mutex);
+            entry.SyncReentryCount = 1;
+            Volatile.Write(ref entry.SyncOwnerThreadId, currentThreadId);
+            return new LockScope(entry, lockStream, isReentrant: false);
         }
         catch
         {
-            if (mutex != null)
+            lockStream?.Dispose();
+            if (semaphoreTaken)
             {
-                if (mutexAcquired)
+                Volatile.Write(ref entry.SyncOwnerThreadId, -1);
+                entry.SyncReentryCount = 0;
+                entry.Semaphore.Release();
+            }
+            throw;
+        }
+    }
+
+    public static async Task<LockScope> AcquireAsync(
+        string filePath,
+        TimeSpan? timeout = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        ct.ThrowIfCancellationRequested();
+
+        string fullPath = Path.GetFullPath(filePath);
+        string lockFilePath = GetLockFilePath(fullPath);
+        EnsureParentDirectory(lockFilePath);
+
+        LockEntry entry = InProcessLocks.GetOrAdd(fullPath, _ => new LockEntry());
+        TimeSpan waitTimeout = timeout ?? TimeSpan.FromSeconds(15);
+
+        bool semaphoreTaken = false;
+        FileStream? lockStream = null;
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            semaphoreTaken = await entry.Semaphore.WaitAsync(waitTimeout, ct).ConfigureAwait(false);
+            if (!semaphoreTaken)
+            {
+                throw new TimeoutException($"Timed out waiting for in-process file lock on '{fullPath}'.");
+            }
+
+            int attempt = 0;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
                 {
-                    try { mutex.ReleaseMutex(); } catch { }
+                    lockStream = new FileStream(
+                        lockFilePath,
+                        FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        bufferSize: 1,
+                        FileOptions.Asynchronous);
+                    break;
                 }
-                mutex.Dispose();
+                catch (IOException) when (sw.Elapsed < waitTimeout)
+                {
+                    int remainingMs = Math.Max(1, (int)(waitTimeout - sw.Elapsed).TotalMilliseconds);
+                    int delayMs = Math.Min(remainingMs, Math.Min(50, 5 + (attempt * 5)) + Random.Shared.Next(0, 10));
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                    attempt++;
+                }
+                catch (IOException ex)
+                {
+                    throw new TimeoutException($"Timed out waiting for cross-process file lock on '{fullPath}'.", ex);
+                }
             }
 
-            if (monitorTaken)
+            return new LockScope(entry, lockStream, isReentrant: false);
+        }
+        catch
+        {
+            if (lockStream != null)
             {
-                Monitor.Exit(syncLock);
+                await lockStream.DisposeAsync().ConfigureAwait(false);
             }
-
+            if (semaphoreTaken)
+            {
+                entry.Semaphore.Release();
+            }
             throw;
         }
     }
@@ -78,11 +155,7 @@ internal static class CrossProcessFileLock
         ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
         ArgumentNullException.ThrowIfNull(writeTempFile);
 
-        string? dir = Path.GetDirectoryName(targetPath);
-        if (!string.IsNullOrWhiteSpace(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
+        EnsureParentDirectory(targetPath);
 
         string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
         try
@@ -106,8 +179,6 @@ internal static class CrossProcessFileLock
                 }
                 catch (UnauthorizedAccessException) when (retries == 0)
                 {
-                    // Sandboxed virtualized folders (e.g., AppContainer AC\) allow CreateFile/WriteFile
-                    // via File.Copy while blocking rename syscalls on File.Move. Preserve ReadOnly checks.
                     bool targetIsReadOnly = File.Exists(targetPath) &&
                         (File.GetAttributes(targetPath) & FileAttributes.ReadOnly) != 0;
                     if (targetIsReadOnly)
@@ -121,7 +192,8 @@ internal static class CrossProcessFileLock
                 catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && retries > 0)
                 {
                     retries--;
-                    Thread.Sleep(Math.Min(80, 10 << Math.Min(attempt, 3)));
+                    int delayMs = Math.Min(80, 10 << Math.Min(attempt, 3)) + Random.Shared.Next(0, 10);
+                    WaitSync(delayMs);
                     attempt++;
                 }
             }
@@ -139,95 +211,124 @@ internal static class CrossProcessFileLock
         }
     }
 
-    private static string BuildMutexName(string fullPath)
+    public static async Task AtomicWriteAsync(
+        string targetPath,
+        Func<string, CancellationToken, Task> writeTempFileAsync,
+        int maxMoveRetries = 10,
+        CancellationToken ct = default)
     {
-        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(fullPath.ToUpperInvariant()));
-        return $"Local\\BaBaBooeyStrap_FileLock_{Convert.ToHexString(hash)[..32]}";
-    }
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
+        ArgumentNullException.ThrowIfNull(writeTempFileAsync);
+        ct.ThrowIfCancellationRequested();
 
-    private static Mutex CreateCurrentUserMutex(string mutexName)
-    {
-        nint saPtr = nint.Zero;
-        GCHandle sdHandle = default;
-        nint mutexHandle = nint.Zero;
+        EnsureParentDirectory(targetPath);
 
+        string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            var sid = WindowsIdentity.GetCurrent().User;
-            if (sid != null)
+            await writeTempFileAsync(tempPath, ct).ConfigureAwait(false);
+
+            if (File.Exists(tempPath))
             {
-                var dacl = new DiscretionaryAcl(isContainer: false, isDS: false, capacity: 1);
-                dacl.AddAccess(
-                    AccessControlType.Allow,
-                    sid,
-                    unchecked((int)Kernel32.MUTEX_ALL_ACCESS),
-                    InheritanceFlags.None,
-                    PropagationFlags.None);
-                var sd = new CommonSecurityDescriptor(
-                    isContainer: false,
-                    isDS: false,
-                    flags: ControlFlags.DiscretionaryAclPresent,
-                    owner: sid,
-                    group: null,
-                    systemAcl: null,
-                    discretionaryAcl: dacl);
-                byte[] sdBytes = new byte[sd.BinaryLength];
-                sd.GetBinaryForm(sdBytes, 0);
-
-                sdHandle = GCHandle.Alloc(sdBytes, GCHandleType.Pinned);
-                var sa = new Kernel32.SECURITY_ATTRIBUTES
-                {
-                    nLength = (uint)Marshal.SizeOf<Kernel32.SECURITY_ATTRIBUTES>(),
-                    lpSecurityDescriptor = sdHandle.AddrOfPinnedObject(),
-                    bInheritHandle = false
-                };
-                saPtr = Marshal.AllocHGlobal((int)sa.nLength);
-                Marshal.StructureToPtr(sa, saPtr, false);
-
-                mutexHandle = Kernel32.CreateMutexW(saPtr, bInitialOwner: false, mutexName);
-                if (mutexHandle != nint.Zero)
-                {
-                    var managedMutex = new Mutex(initiallyOwned: false);
-                    var placeholderHandle = managedMutex.SafeWaitHandle;
-                    managedMutex.SafeWaitHandle = new SafeWaitHandle(mutexHandle, ownsHandle: true);
-                    mutexHandle = nint.Zero;
-                    placeholderHandle.Dispose();
-                    return managedMutex;
-                }
+                await using var flushStream = new FileStream(
+                    tempPath,
+                    FileMode.Open,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    bufferSize: 4096,
+                    FileOptions.Asynchronous);
+                await flushStream.FlushAsync(ct).ConfigureAwait(false);
+                flushStream.Flush(flushToDisk: true);
             }
-        }
-        catch
-        {
-            if (mutexHandle != nint.Zero)
+
+            int retries = Math.Max(0, maxMoveRetries);
+            int attempt = 0;
+            while (true)
             {
-                Kernel32.CloseHandle(mutexHandle);
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    File.Move(tempPath, targetPath, overwrite: true);
+                    break;
+                }
+                catch (UnauthorizedAccessException) when (retries == 0)
+                {
+                    bool targetIsReadOnly = File.Exists(targetPath) &&
+                        (File.GetAttributes(targetPath) & FileAttributes.ReadOnly) != 0;
+                    if (targetIsReadOnly)
+                    {
+                        throw;
+                    }
+
+                    File.Copy(tempPath, targetPath, overwrite: true);
+                    break;
+                }
+                catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && retries > 0)
+                {
+                    retries--;
+                    int delayMs = Math.Min(80, 10 << Math.Min(attempt, 3)) + Random.Shared.Next(0, 15);
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                    attempt++;
+                }
             }
         }
         finally
         {
-            if (saPtr != nint.Zero)
+            try
             {
-                Marshal.FreeHGlobal(saPtr);
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
             }
-            if (sdHandle.IsAllocated)
-            {
-                sdHandle.Free();
-            }
+            catch { }
         }
-
-        return new Mutex(false, mutexName);
     }
 
-    private sealed class LockScope : IDisposable
+    internal static void WaitSync(int milliseconds)
     {
-        private readonly object _syncLock;
-        private readonly Mutex _mutex;
+        if (milliseconds <= 0)
+        {
+            return;
+        }
+
+        using var delayEvent = new ManualResetEventSlim(initialState: false);
+        delayEvent.Wait(milliseconds);
+    }
+
+    private static string GetLockFilePath(string fullPath) =>
+        fullPath.EndsWith(".lock", StringComparison.OrdinalIgnoreCase)
+            ? $"{fullPath}.lck"
+            : $"{fullPath}.lock";
+
+    private static void EnsureParentDirectory(string path)
+    {
+        string? dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+    }
+
+    internal sealed class LockEntry
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public int SyncOwnerThreadId = -1;
+        public int SyncReentryCount;
+    }
+
+    internal sealed class LockScope : IDisposable, IAsyncDisposable
+    {
+        private readonly LockEntry _entry;
+        private readonly FileStream? _lockStream;
+        private readonly bool _isReentrant;
         private int _disposed;
 
-        public LockScope(object syncLock, Mutex mutex)
+        public LockScope(LockEntry entry, FileStream? lockStream, bool isReentrant)
         {
-            _syncLock = syncLock;
-            _mutex = mutex;
+            _entry = entry;
+            _lockStream = lockStream;
+            _isReentrant = isReentrant;
         }
 
         public void Dispose()
@@ -237,15 +338,53 @@ internal static class CrossProcessFileLock
                 return;
             }
 
+            if (_isReentrant)
+            {
+                _entry.SyncReentryCount--;
+                return;
+            }
+
+            Volatile.Write(ref _entry.SyncOwnerThreadId, -1);
+            _entry.SyncReentryCount = 0;
+
             try
             {
-                _mutex.ReleaseMutex();
+                _lockStream?.Dispose();
             }
             catch { }
             finally
             {
-                _mutex.Dispose();
-                Monitor.Exit(_syncLock);
+                _entry.Semaphore.Release();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            if (_isReentrant)
+            {
+                _entry.SyncReentryCount--;
+                return;
+            }
+
+            Volatile.Write(ref _entry.SyncOwnerThreadId, -1);
+            _entry.SyncReentryCount = 0;
+
+            try
+            {
+                if (_lockStream != null)
+                {
+                    await _lockStream.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            catch { }
+            finally
+            {
+                _entry.Semaphore.Release();
             }
         }
     }

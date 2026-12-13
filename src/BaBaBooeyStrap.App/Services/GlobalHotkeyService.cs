@@ -39,6 +39,8 @@ public sealed class GlobalHotkeyService : IDisposable
     private volatile bool _directSlotsEnabled;
     private volatile bool _disposed;
 
+    public event EventHandler? ToggleHud;
+    public event EventHandler? OpenCommands;
     public event EventHandler? QuickSwitcherRequested;
     public event EventHandler? CycleNextWindowRequested;
     public event EventHandler? CyclePreviousWindowRequested;
@@ -100,6 +102,8 @@ public sealed class GlobalHotkeyService : IDisposable
 
             nint hwnd = _hwndSource.Handle;
 
+            RegisterConfiguredHotkey(hwnd, settings.Companion.ComplianceAcknowledged, settings.Companion.HudHotkey, 103, "CompanionHud");
+            RegisterConfiguredHotkey(hwnd, settings.Companion.ComplianceAcknowledged, settings.Companion.CommandBarHotkey, 104, "CompanionCommands");
             RegisterConfiguredHotkey(hwnd, settings.EnableQuickSwitcherHotkey, settings.QuickSwitcherHotkey, QuickSwitcherHotkeyId, KeyQuickSwitcher);
             RegisterConfiguredHotkey(hwnd, settings.EnableCycleWindowHotkey, settings.CycleWindowHotkey, CycleWindowHotkeyId, KeyCycleWindow);
             RegisterConfiguredHotkey(hwnd, settings.EnableCyclePreviousWindowHotkey, settings.CyclePreviousWindowHotkey, CyclePreviousWindowHotkeyId, KeyCyclePreviousWindow);
@@ -307,9 +311,60 @@ public sealed class GlobalHotkeyService : IDisposable
         }
     }
 
+    private sealed class HookReadySignal
+    {
+        private readonly ManualResetEventSlim _event = new(false);
+        private readonly object _lock = new();
+        private bool _result;
+        private bool _disposed;
+        private int _refs = 2;
+
+        public void Set(bool ok)
+        {
+            lock (_lock)
+            {
+                if (_disposed) return;
+                _result = ok;
+                _event.Set();
+            }
+        }
+
+        public bool Wait(TimeSpan timeout)
+        {
+            try
+            {
+                if (!_event.Wait(timeout))
+                {
+                    return false;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+
+            lock (_lock)
+            {
+                return !_disposed && _result;
+            }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refs) != 0) return;
+
+            lock (_lock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _event.Dispose();
+            }
+        }
+    }
+
     private bool InstallKeyboardHook(uint modifiers, string rawModifierText)
     {
-        var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var readySignal = new HookReadySignal();
         var hookCts = new CancellationTokenSource();
         CancellationToken ct = hookCts.Token;
         User32.LowLevelKeyboardProc localDelegate = KeyboardHookCallback;
@@ -322,7 +377,7 @@ public sealed class GlobalHotkeyService : IDisposable
             {
                 if (ct.IsCancellationRequested)
                 {
-                    readyTcs.TrySetResult(false);
+                    readySignal.Set(false);
                     return;
                 }
 
@@ -342,7 +397,7 @@ public sealed class GlobalHotkeyService : IDisposable
 
                 if (!shouldInstall)
                 {
-                    readyTcs.TrySetResult(false);
+                    readySignal.Set(false);
                     return;
                 }
 
@@ -351,12 +406,12 @@ public sealed class GlobalHotkeyService : IDisposable
                 {
                     int err = Marshal.GetLastWin32Error();
                     _logger.Warn("GlobalHotkeyService", $"Failed to install direct slot keyboard hook for '{rawModifierText}+1..9' (Win32 error {err}).");
-                    readyTcs.TrySetResult(false);
+                    readySignal.Set(false);
                     return;
                 }
 
                 Volatile.Write(ref _keyboardHookHandle, installedHook);
-                readyTcs.TrySetResult(true);
+                readySignal.Set(true);
 
                 while (!ct.IsCancellationRequested && User32.GetMessageW(out var msg, nint.Zero, 0, 0) > 0)
                 {
@@ -367,10 +422,11 @@ public sealed class GlobalHotkeyService : IDisposable
             catch (Exception ex)
             {
                 _logger.Warn("GlobalHotkeyService", $"Direct slot hook thread error: {ex.Message}");
-                readyTcs.TrySetResult(false);
+                readySignal.Set(false);
             }
             finally
             {
+                readySignal.Release();
                 _swallowedDirectSlotVks.Clear();
                 _swallowedDirectSlotDownTicks.Clear();
 
@@ -415,6 +471,8 @@ public sealed class GlobalHotkeyService : IDisposable
             {
                 if (localHandle.IsAllocated) localHandle.Free();
                 hookCts.Dispose();
+                readySignal.Release();
+                readySignal.Release();
                 return false;
             }
 
@@ -431,14 +489,15 @@ public sealed class GlobalHotkeyService : IDisposable
         bool hookOk = false;
         try
         {
-            if (readyTcs.Task.Wait(TimeSpan.FromSeconds(2)))
-            {
-                hookOk = readyTcs.Task.Result;
-            }
+            hookOk = readySignal.Wait(TimeSpan.FromSeconds(2));
         }
         catch
         {
             hookOk = false;
+        }
+        finally
+        {
+            readySignal.Release();
         }
 
         if (!hookOk)
@@ -503,7 +562,8 @@ public sealed class GlobalHotkeyService : IDisposable
         if (msg == User32.WM_HOTKEY)
         {
             int id = wParam.ToInt32();
-            if (id == QuickSwitcherHotkeyId)
+            if (id is 103 or 104) { handled = true; RaiseSafe(id == 103 ? ToggleHud : OpenCommands, EventArgs.Empty); }
+            else if (id == QuickSwitcherHotkeyId)
             {
                 handled = true;
                 RaiseSafe(QuickSwitcherRequested, EventArgs.Empty);
@@ -579,6 +639,30 @@ public sealed class GlobalHotkeyService : IDisposable
         }
     }
 
+    private void RunOnDispatcherNonBlocking(Action action)
+    {
+        var dispatcher = _dispatcher ?? Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess())
+        {
+            action();
+            return;
+        }
+
+        if (dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = dispatcher.BeginInvoke(action);
+        }
+        catch (Exception ex) when (ex is TaskCanceledException or OperationCanceledException or InvalidOperationException)
+        {
+            _logger.Debug("GlobalHotkeyService", $"Dispatcher invocation skipped during shutdown: {ex.Message}");
+        }
+    }
+
     private void UnregisterSystemHotkeysOnDispatcher()
     {
         if (_hwndSource == null || _hwndSource.Handle == nint.Zero)
@@ -602,7 +686,7 @@ public sealed class GlobalHotkeyService : IDisposable
 
         UninstallKeyboardHook();
 
-        RunOnDispatcher(() =>
+        RunOnDispatcherNonBlocking(() =>
         {
             UnregisterSystemHotkeysOnDispatcher();
 

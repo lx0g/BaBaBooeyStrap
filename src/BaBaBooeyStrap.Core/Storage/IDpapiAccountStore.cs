@@ -36,4 +36,47 @@ public interface IDpapiAccountStore
             RobloxSettings = match.RobloxSettings
         };
     }
+
+    Task<IReadOnlyList<RobloxAccount>> LoadAllAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(LoadAll());
+    }
+
+    Task SaveAllAsync(IEnumerable<RobloxAccount> accounts, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        SaveAll(accounts);
+        return Task.CompletedTask;
+    }
+
+    Task<RobloxAccount> UpsertAsync(RobloxAccount account, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(Upsert(account));
+    }
+
+    Task<RobloxAccount?> GetByIdAsync(Guid id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(GetById(id));
+    }
+
+    Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(Delete(id));
+    }
+
+    Task<bool> UpdateLastLaunchedAtAsync(Guid id, DateTimeOffset timestamp, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(UpdateLastLaunchedAt(id, timestamp));
+    }
+
+    Task<RobloxAccount?> GetMetadataByUserIdAsync(long userId, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(GetMetadataByUserId(userId));
+    }
 }

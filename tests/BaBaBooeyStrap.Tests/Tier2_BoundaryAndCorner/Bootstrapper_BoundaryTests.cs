@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Security;
 using System.Xml.Linq;
@@ -7,13 +8,19 @@ using BaBaBooeyStrap.Bootstrapper.Deployment.Models;
 using BaBaBooeyStrap.Bootstrapper.Mods;
 using BaBaBooeyStrap.Bootstrapper.Mods.Presets;
 using BaBaBooeyStrap.Bootstrapper.Settings;
+using System.Security.Cryptography;
+using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Tier2_BoundaryAndCorner;
 
+[Trait("Tier", "Tier2")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F04")]
 public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -221,22 +228,61 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     // =========================================================================
 
     [Fact]
-    public void F13_Mods_SymlinkOrJunctionLoop_DetectsRecursiveDirectoriesAndAborts()
+    [Trait("Feature", "F08")]
+    public async Task F13_Mods_SymlinkOrJunctionLoop_DetectsRecursiveDirectoriesAndAborts()
     {
-        // Arrange: Empty source directory
-        string emptySource = Path.Combine(_env.RootPath, "empty_source_mods");
-        string target = Path.Combine(_env.RootPath, "target_mods");
-        Directory.CreateDirectory(emptySource);
-        Directory.CreateDirectory(target);
+        // Arrange: Containment checks, dangerous mesh/.backups filtering, and reparse-point junction guard
+        using var sandbox = new TestSandboxPaths();
+        string modSrc = sandbox.Modifications;
+        string versionDir = sandbox.GetVersionDirectory("version-f13-junction");
+        Directory.CreateDirectory(versionDir);
 
-        // Act
-        var result = ModOverlayEngine.ApplyModifications(emptySource, target);
+        // 1. Deterministic path traversal / containment rejection via public ModOverlayEngine + TestSandboxPaths APIs
+        ModOverlayEngine.TryMapToPackage("../escape.txt", out _, out _).Should().BeFalse();
+        ModOverlayEngine.TryMapToPackage(@"C:\evil.dll", out _, out _).Should().BeFalse();
+        ModOverlayEngine.TryMapToPackage(@"a\..\..\escape.txt", out _, out _).Should().BeFalse();
+        Action escapeVersion = () => sandbox.GetVersionDirectory("../escape");
+        escapeVersion.Should().Throw<ArgumentException>();
 
-        // Assert
-        result.Should().BeEmpty();
+        // 2. Dangerous avatar mesh and internal .backups excluded
+        string headMesh = Path.Combine(modSrc, "content", "avatar", "heads", "head.mesh");
+        string backupCached = Path.Combine(modSrc, ".backups", "old.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(headMesh)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(backupCached)!);
+        File.WriteAllText(headMesh, "bad-mesh");
+        File.WriteAllText(backupCached, "old-backup");
+
+        // 3. External target + optional NTFS junction inside modSrc (if sandbox ACL permits)
+        string externalTarget = Path.Combine(sandbox.RootPath, "external_secret_dir");
+        Directory.CreateDirectory(externalTarget);
+        File.WriteAllText(Path.Combine(externalTarget, "secret.txt"), "do-not-copy");
+
+        string junctionPath = Path.Combine(modSrc, "linked_loop");
+        bool junctionCreated = TryCreateNtfsJunction(junctionPath, externalTarget);
+
+        var engine = new ModOverlayEngine();
+        var result = await engine.ApplyModificationsAsync(modSrc, versionDir);
+
+        result.Success.Should().BeTrue();
+        File.Exists(Path.Combine(versionDir, "content", "avatar", "heads", "head.mesh")).Should().BeFalse();
+        File.Exists(Path.Combine(versionDir, ".backups", "old.txt")).Should().BeFalse();
+        File.Exists(Path.Combine(versionDir, "linked_loop", "secret.txt")).Should().BeFalse();
+
+        if (junctionCreated)
+        {
+            // Passing the junction directly as modificationsFolder or packOverlayFolder must be refused
+            var refusedResult = await engine.ApplyModificationsAsync(junctionPath, versionDir);
+            refusedResult.Success.Should().BeFalse();
+            refusedResult.ErrorMessage.Should().Contain("reparse point");
+
+            var packSvc = new ModPackService(junctionPath, Path.Combine(sandbox.Base, "PackOverlay"));
+            Func<Task> discoverOnJunction = () => packSvc.DiscoverPacksAsync();
+            await discoverOnJunction.Should().ThrowAsync<InvalidDataException>();
+        }
     }
 
     [Fact]
+    [Trait("Feature", "F08")]
     public void F13_Mods_ReadOnlyDestinationFile_UnsetsAttributeAndOverwrites()
     {
         // Arrange
@@ -262,6 +308,7 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     }
 
     [Fact]
+    [Trait("Feature", "F08")]
     public void F13_Mods_EmptyModificationsFolder_ExecutesNoOpWithoutError()
     {
         // Arrange
@@ -276,36 +323,128 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     }
 
     [Fact]
-    public void F13_Mods_InvalidFilenameCharactersInModFolder_SkipsFileWithWarning()
+    [Trait("Feature", "F08")]
+    public async Task F13_Mods_InvalidFilenameCharactersInModFolder_SkipsFileWithWarning()
     {
-        // Arrange: Mod folder with reserved name CON.txt
-        string modSrc = Path.Combine(_env.RootPath, "reserved_mod_src");
-        string modDst = Path.Combine(_env.RootPath, "reserved_mod_dst");
-        Directory.CreateDirectory(modSrc);
+        // Arrange: Mix valid mod asset with excluded files (README.txt, .lock, .backups, dangerous meshes)
+        using var sandbox = new TestSandboxPaths();
+        string modSrc = sandbox.Modifications;
+        string modDst = sandbox.GetVersionDirectory("version-f13-exclusions");
         Directory.CreateDirectory(modDst);
 
-        string normalFile = Path.Combine(modSrc, "valid.txt");
-        File.WriteAllText(normalFile, "ValidFileContent");
+        string validFile = Path.Combine(modSrc, "content", "textures", "valid.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(validFile)!);
+        File.WriteAllBytes(validFile, [1, 2, 3, 4]);
+
+        File.WriteAllText(Path.Combine(modSrc, "README.txt"), "readme");
+        File.WriteAllText(Path.Combine(modSrc, "debug.lock"), "lock");
+
+        string backupFile = Path.Combine(modSrc, ".backups", "cached.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(backupFile)!);
+        File.WriteAllBytes(backupFile, [9, 9]);
+
+        string compositingMesh = Path.Combine(modSrc, "content", "avatar", "compositing", "bad.mesh");
+        string avatarMesh = Path.Combine(modSrc, "content", "avatar", "meshes", "bad.mesh");
+        Directory.CreateDirectory(Path.GetDirectoryName(compositingMesh)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(avatarMesh)!);
+        File.WriteAllText(compositingMesh, "bad1");
+        File.WriteAllText(avatarMesh, "bad2");
+
+        // Also test ModPackService non-asset filtering
+        string packsDir = Path.Combine(sandbox.Base, "ModPacks");
+        string packDir = Path.Combine(packsDir, "filter-pack");
+        Directory.CreateDirectory(Path.Combine(packDir, "content", "textures"));
+        Directory.CreateDirectory(Path.Combine(packDir, "scripts"));
+        File.WriteAllBytes(Path.Combine(packDir, "content", "textures", "good.png"), [7, 8]);
+        File.WriteAllBytes(Path.Combine(packDir, "evil.exe"), [0x4D, 0x5A]);
+        File.WriteAllText(Path.Combine(packDir, "scripts", "script.ps1"), "echo hi");
 
         // Act
-        var applied = ModOverlayEngine.ApplyModifications(modSrc, modDst);
+        var engine = new ModOverlayEngine();
+        var applyResult = await engine.ApplyModificationsAsync(modSrc, modDst);
+        var packService = new ModPackService(packsDir, Path.Combine(sandbox.Base, "PackOverlay"));
+        var packs = await packService.DiscoverPacksAsync();
 
         // Assert
-        applied.Should().Contain("valid.txt");
+        applyResult.Success.Should().BeTrue();
+        applyResult.ManifestedFiles.Should().Contain("content/textures/valid.png");
+        applyResult.ManifestedFiles.Should().NotContain("README.txt");
+        applyResult.ManifestedFiles.Should().NotContain("debug.lock");
+        applyResult.ManifestedFiles.Should().NotContain(".backups/cached.png");
+        applyResult.ManifestedFiles.Should().NotContain("content/avatar/compositing/bad.mesh");
+        applyResult.ManifestedFiles.Should().NotContain("content/avatar/meshes/bad.mesh");
+
+        File.Exists(Path.Combine(modDst, "content", "textures", "valid.png")).Should().BeTrue();
+        File.Exists(Path.Combine(modDst, "README.txt")).Should().BeFalse();
+        File.Exists(Path.Combine(modDst, "debug.lock")).Should().BeFalse();
+        File.Exists(Path.Combine(modDst, ".backups", "cached.png")).Should().BeFalse();
+        File.Exists(Path.Combine(modDst, "content", "avatar", "compositing", "bad.mesh")).Should().BeFalse();
+        File.Exists(Path.Combine(modDst, "content", "avatar", "meshes", "bad.mesh")).Should().BeFalse();
+
+        packs.Should().ContainSingle();
+        packs[0].RelativeFiles.Should().Equal("content/textures/good.png");
     }
 
     [Fact]
-    public void F13_Mods_ConcurrentModificationDuringOverlayCopy_HandlesSharingViolation()
+    [Trait("Feature", "F08")]
+    public async Task F13_Mods_ConcurrentModificationDuringOverlayCopy_HandlesSharingViolation()
     {
-        // Arrange: Clean modifications handles missing files cleanly
-        string versionDir = Path.Combine(_env.RootPath, "clean_missing_target");
+        // Arrange: Two mod files where the second target in versionDir is locked exclusively
+        using var sandbox = new TestSandboxPaths();
+        string modSrc = sandbox.Modifications;
+        string versionDir = sandbox.GetVersionDirectory("version-f13-locked");
         Directory.CreateDirectory(versionDir);
 
-        // Act: cleaning non-existent manifested file does not throw
-        Action act = () => ModOverlayEngine.CleanModifications(versionDir, new[] { "missing_file.txt" });
+        string src1 = Path.Combine(modSrc, "content", "textures", "a_first.png");
+        string src2 = Path.Combine(modSrc, "content", "textures", "z_second.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(src1)!);
+        File.WriteAllText(src1, "new-first");
+        File.WriteAllText(src2, "new-second");
 
-        // Assert
-        act.Should().NotThrow();
+        string dst1 = Path.Combine(versionDir, "content", "textures", "a_first.png");
+        string dst2 = Path.Combine(versionDir, "content", "textures", "z_second.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(dst1)!);
+        File.WriteAllText(dst1, "orig-1");
+        File.WriteAllText(dst2, "orig-2");
+
+        var engine = new ModOverlayEngine();
+
+        // Act: Hold FileShare.None on second target
+        ModApplyResult result;
+        using (new FileStream(dst2, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            result = await engine.ApplyModificationsAsync(modSrc, versionDir);
+        }
+
+        // Assert: Pre-flight lock probe aborts atomically before writing first file or creating .backups
+        result.Success.Should().BeFalse();
+        result.AppliedCount.Should().Be(0);
+        result.ErrorMessage.Should().Contain("locked");
+        File.ReadAllText(dst1).Should().Be("orig-1");
+        File.ReadAllText(dst2).Should().Be("orig-2");
+        Directory.Exists(Path.Combine(modSrc, ".backups")).Should().BeFalse();
+    }
+
+    private static bool TryCreateNtfsJunction(string linkPath, string targetPath)
+    {
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            });
+            proc?.WaitForExit(3000);
+            return proc?.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     // =========================================================================
@@ -313,6 +452,7 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     // =========================================================================
 
     [Fact]
+    [Trait("Feature", "F08")]
     public void F14_FontMods_InvalidMagicBytes_RejectsNonTtfOtfFiles()
     {
         // Arrange: 4 bytes of non-font data
@@ -326,6 +466,7 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     }
 
     [Fact]
+    [Trait("Feature", "F08")]
     public void F14_CursorMods_CorruptedPngOrCurHeader_RejectsCorruptedCursor()
     {
         // Arrange: Bad PNG header
@@ -339,6 +480,7 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     }
 
     [Fact]
+    [Trait("Feature", "F08")]
     public void F14_AudioMods_CorruptedOggAudio_ValidatesOggHeaderForDeathSound()
     {
         // Arrange: Non-Ogg container bytes
@@ -354,6 +496,7 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     }
 
     [Fact]
+    [Trait("Feature", "F08")]
     public void F14_FontMods_HugeFontFileExceedingLimit_RejectsOversizedAsset()
     {
         // Arrange: Byte array exceeding 50MB
@@ -368,6 +511,7 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     }
 
     [Fact]
+    [Trait("Feature", "F08")]
     public void F14_Mods_ResetToDefaults_RestoresOriginalAssetsWhenBackupExists()
     {
         // Arrange
@@ -546,32 +690,67 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     [Fact]
     public void F24_Dialogs_MissingThemeAssetsOrIcons_RendersWithSystemDefaultIcon()
     {
-        // Arrange: Custom icon path doesn't exist
-        var settings = new Settings
-        {
-            BootstrapperIconCustomLocation = @"C:\Fake\NonExistentIcon.ico",
-            BootstrapperIcon = BootstrapperIcon.IconBloxstrap
-        };
+        // Arrange: Persist v2 settings referencing non-existent custom icon & custom theme name via SettingsStore
+        using var sandbox = new TestSandboxPaths();
+        var store = new SettingsStore(sandbox.SettingsFile);
+        store.Prop.BootstrapperIconCustomLocation = Path.Combine(sandbox.Base, "Missing", "NonExistentIcon.ico");
+        store.Prop.BootstrapperIcon = BootstrapperIcon.IconBloxstrap;
+        store.Prop.CustomThemeName = "NonExistentCustomTheme";
+        store.Prop.ThemePalette = ThemePalette.ObsidianIndigo;
+        store.Save();
 
-        // Assert: Valid fallback enum maintained
-        settings.BootstrapperIcon.Should().Be(BootstrapperIcon.IconBloxstrap);
+        // Act
+        var reloaded = new SettingsStore(sandbox.SettingsFile);
+        reloaded.Load();
+
+        // Assert: Valid v2 schema & palette/icon values survive without falling back to broken state
+        reloaded.Prop.SettingsVersion.Should().Be(Settings.CurrentSettingsVersion);
+        reloaded.Prop.BootstrapperIcon.Should().Be(BootstrapperIcon.IconBloxstrap);
+        reloaded.Prop.ThemePalette.Should().Be(ThemePalette.ObsidianIndigo);
+        File.Exists(reloaded.Prop.BootstrapperIconCustomLocation).Should().BeFalse();
+    }
+
+    private sealed class SyncProgressReporter<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
     }
 
     [Fact]
-    public void F24_Dialogs_RapidProgressUpdatesFromDownloader_ThrottlesUiDispatches()
+    public async Task F24_Dialogs_RapidProgressUpdatesFromDownloader_ThrottlesUiDispatches()
     {
-        // Arrange: 10,000 progress events dispatched in loop
-        int receivedEvents = 0;
-        var progress = new Progress<double>(p => receivedEvents++);
+        // Arrange: Large multi-chunk payload (~2 MB => 25+ 80KB buffer reads in milliseconds)
+        using var sandbox = new TestSandboxPaths();
+        const string cdnHost = "https://setup.rbxcdn.com";
+        const string versionGuid = "version-progress-throttle";
+        byte[] payload = new byte[2 * 1024 * 1024];
+        Random.Shared.NextBytes(payload);
+        string md5 = Convert.ToHexString(MD5.HashData(payload)).ToLowerInvariant();
+
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet($"{cdnHost}/{versionGuid}-RobloxApp.zip").RespondWithBytes(payload);
+        using var client = handler.ToHttpClient();
+
+        var reports = new List<PackageDownloadProgress>();
+        var progress = new SyncProgressReporter<PackageDownloadProgress>(p =>
+        {
+            lock (reports) reports.Add(p);
+        });
+
+        var downloader = new PackageDownloader();
+        var descriptors = new[] { new PackageRecord("RobloxApp.zip", md5, payload.Length, payload.Length) };
 
         // Act
-        for (int i = 0; i < 1000; i++)
-        {
-            ((IProgress<double>)progress).Report(i / 10.0);
-        }
+        await downloader.DownloadPackagesAsync(client, cdnHost, versionGuid, descriptors, Path.Combine(sandbox.Downloads, versionGuid), progress);
 
-        // Assert: Progress handler completes safely without memory issues
-        receivedEvents.Should().BeGreaterThan(0);
+        // Assert: Throttled progress reports remain monotonic and terminate at 100%
+        reports.Should().NotBeEmpty();
+        reports.Count.Should().BeLessThan(26, "50ms throttle must coalesce rapid 80KB chunk reads");
+        reports[^1].ProgressPercentage.Should().Be(100.0);
+        for (int i = 1; i < reports.Count; i++)
+        {
+            reports[i].DownloadedBytes.Should().BeGreaterThanOrEqualTo(reports[i - 1].DownloadedBytes);
+            reports[i].ProgressPercentage.Should().BeInRange(0.0, 100.0);
+        }
     }
 
     [Fact]
@@ -598,16 +777,27 @@ public sealed class Bootstrapper_BoundaryTests : IClassFixture<MockRobloxEnviron
     [Fact]
     public void F24_Dialogs_InvalidBootstrapperStyleEnumInSettings_DefaultsToFluent()
     {
-        // Arrange: Integer value cast to enum
-        int invalidStyleNumber = 999;
-        var style = (BootstrapperStyle)invalidStyleNumber;
+        // Arrange: Disk JSON contains an unknown enum string & unrecognized fields
+        using var sandbox = new TestSandboxPaths();
+        File.WriteAllText(sandbox.SettingsFile, """
+            {
+              "SettingsVersion": 2,
+              "BootstrapperStyle": "NonExistentRemovedStyle",
+              "UnknownLegacyField": "ignored"
+            }
+            """);
 
-        // Act: Check whether style is defined
-        bool isDefined = Enum.IsDefined(style);
+        var store = new SettingsStore(sandbox.SettingsFile);
+        bool loadErrorRaised = false;
+        store.OnLoadError += (_, _) => loadErrorRaised = true;
+
+        // Act: JsonManager safely catches JsonException, backs up file, and restores FluentAeroDialog default
+        store.Load();
 
         // Assert
-        isDefined.Should().BeFalse();
-        var fallback = isDefined ? style : BootstrapperStyle.FluentDialog;
-        fallback.Should().Be(BootstrapperStyle.FluentDialog);
+        loadErrorRaised.Should().BeTrue();
+        store.Prop.SettingsVersion.Should().Be(Settings.CurrentSettingsVersion);
+        store.Prop.BootstrapperStyle.Should().Be(BootstrapperStyle.FluentAeroDialog);
+        Directory.GetFiles(sandbox.Base, "Settings.json.corrupted.*.bak").Should().ContainSingle();
     }
 }

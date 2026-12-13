@@ -146,4 +146,239 @@ public sealed class ModOverlayEngineTests : IDisposable
         AvatarBackgroundPresetHandler.SetOldAvatarBackground(false, _modificationsDir);
         File.Exists(rbxlPath).Should().BeFalse();
     }
+
+    [Fact]
+    public async Task ApplyModificationsAsync_RestoresRootPrefixFlatAndNestedFilesWithoutBackups()
+    {
+        // Arrange: previous manifest had root-level WebView2Loader.dll and nested locales/en-US.pak from WebView2.zip,
+        // plus custom/extra.dll that is NotInPackage, and RobloxPlayerBeta.exe that is protected even if NotInPackage
+        string webViewDll = Path.Combine(_versionDir, "WebView2Loader.dll");
+        string localePak = Path.Combine(_versionDir, "locales", "en-US.pak");
+        string extraDll = Path.Combine(_versionDir, "extra.dll");
+        string playerExe = Path.Combine(_versionDir, "RobloxPlayerBeta.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(localePak)!);
+
+        File.WriteAllText(webViewDll, "modded-wv");
+        File.WriteAllText(localePak, "modded-locale");
+        File.WriteAllText(extraDll, "mod-only-extra");
+        File.WriteAllText(playerExe, "real-player-exe");
+
+        var previousManifest = new List<string>
+        {
+            "WebView2Loader.dll",
+            "locales/en-US.pak",
+            "extra.dll",
+            "RobloxPlayerBeta.exe"
+        };
+
+        var probedPackages = new List<(string Pkg, string Rel)>();
+        Task<PackageFileRestoreOutcome> Restorer(string pkg, string rel)
+        {
+            probedPackages.Add((pkg, rel));
+            if (pkg.Equals("WebView2.zip", StringComparison.OrdinalIgnoreCase) &&
+                (rel.Equals("WebView2Loader.dll", StringComparison.OrdinalIgnoreCase) ||
+                 rel.Equals("locales\\en-US.pak", StringComparison.OrdinalIgnoreCase)))
+            {
+                string dest = Path.Combine(_versionDir, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                File.WriteAllText(dest, "original-" + rel);
+                return Task.FromResult(PackageFileRestoreOutcome.Restored);
+            }
+            return Task.FromResult(PackageFileRestoreOutcome.NotInPackage);
+        }
+
+        // Act
+        var result = await _engine.ApplyModificationsAsync(
+            _modificationsDir,
+            _versionDir,
+            previousManifest,
+            Restorer);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        File.ReadAllText(webViewDll).Should().Be("original-WebView2Loader.dll");
+        File.ReadAllText(localePak).Should().Be("original-locales\\en-US.pak");
+        File.Exists(extraDll).Should().BeFalse();
+        File.Exists(playerExe).Should().BeTrue();
+        probedPackages.Should().Contain(("WebView2.zip", "locales\\en-US.pak"));
+
+        // Verify TryMapToPackage & GetCandidatePackages
+        ModOverlayEngine.TryMapToPackage("locales/en-US.pak", out string? pkgName, out string? sub).Should().BeTrue();
+        pkgName.Should().Be("RobloxApp.zip");
+        sub.Should().Be("locales\\en-US.pak");
+        ModOverlayEngine.GetCandidatePackages("locales/en-US.pak").Select(c => c.PackageName)
+            .Should().Contain(new[] { "RobloxApp.zip", "redist.zip", "WebView2.zip" });
+    }
+
+    [Fact]
+    public async Task ApplyModificationsAsync_LegacyTwoArgRestorer_IteratesRootPrefixCandidatesSafely()
+    {
+        string localePak = Path.Combine(_versionDir, "locales", "en-US.pak");
+        Directory.CreateDirectory(Path.GetDirectoryName(localePak)!);
+        File.WriteAllText(localePak, "modded-locale");
+
+        var calls = new List<(string Pkg, string Rel)>();
+        Task LegacyRestorer(string pkg, string rel)
+        {
+            calls.Add((pkg, rel));
+            if (pkg.Equals("WebView2.zip", StringComparison.OrdinalIgnoreCase))
+            {
+                File.WriteAllText(localePak, "restored-from-webview2");
+            }
+            return Task.CompletedTask;
+        }
+
+        var result = await _engine.ApplyModificationsAsync(
+            _modificationsDir,
+            _versionDir,
+            new[] { "locales/en-US.pak" },
+            LegacyRestorer);
+
+        result.Success.Should().BeTrue();
+        File.ReadAllText(localePak).Should().Be("restored-from-webview2");
+        calls.Should().Contain(("WebView2.zip", "locales\\en-US.pak"));
+        // Stops once restored rather than probing remaining root packages unnecessarily
+        calls.Last().Pkg.Should().Be("WebView2.zip");
+    }
+
+    [Fact]
+    public async Task ApplyModificationsAsync_LegacyTwoArgRestorer_DoesNotIncrementRestoredCountWhenNoCandidateRestores()
+    {
+        string localePak = Path.Combine(_versionDir, "locales", "en-US.pak");
+        Directory.CreateDirectory(Path.GetDirectoryName(localePak)!);
+        File.WriteAllText(localePak, "modded-locale");
+
+        var calls = new List<(string Pkg, string Rel)>();
+        Task NoOpLegacyRestorer(string pkg, string rel)
+        {
+            calls.Add((pkg, rel));
+            return Task.CompletedTask;
+        }
+
+        var result = await _engine.ApplyModificationsAsync(
+            _modificationsDir,
+            _versionDir,
+            new[] { "locales/en-US.pak" },
+            NoOpLegacyRestorer);
+
+        result.Success.Should().BeTrue();
+        result.RestoredCount.Should().Be(0);
+        calls.Should().NotBeEmpty();
+        File.ReadAllText(localePak).Should().Be("modded-locale");
+    }
+
+    [Fact]
+    public async Task ApplyModificationsAsync_CacheUnavailablePreservesManifestEntry()
+    {
+        string target = Path.Combine(_versionDir, "content", "textures", "keep.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        File.WriteAllText(target, "mod-bytes");
+
+        var result = await _engine.ApplyModificationsAsync(
+            _modificationsDir,
+            _versionDir,
+            new[] { "content/textures/keep.png" },
+            (_, _) => Task.FromResult(PackageFileRestoreOutcome.CacheUnavailable));
+
+        result.Success.Should().BeTrue();
+        File.Exists(target).Should().BeTrue();
+        result.ManifestedFiles.Should().Contain("content/textures/keep.png");
+    }
+
+    [Fact]
+    public async Task ApplyModificationsAsync_LockedTargetFile_AbortsAtomicallyWithoutTouchingEarlierFilesOrBackups()
+    {
+        // Arrange: two mod files where the second target in versionDir is locked
+        string mod1 = Path.Combine(_modificationsDir, "content", "textures", "a_first.png");
+        string mod2 = Path.Combine(_modificationsDir, "content", "textures", "z_second.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(mod1)!);
+        File.WriteAllText(mod1, "new-first");
+        File.WriteAllText(mod2, "new-second");
+
+        string dst1 = Path.Combine(_versionDir, "content", "textures", "a_first.png");
+        string dst2 = Path.Combine(_versionDir, "content", "textures", "z_second.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(dst1)!);
+        File.WriteAllText(dst1, "original-first");
+        File.WriteAllText(dst2, "original-second");
+
+        using (var lockHandle = new FileStream(dst2, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var result = await _engine.ApplyModificationsAsync(
+                _modificationsDir,
+                _versionDir,
+                previousManifest: null,
+                packageFileRestorerWithOutcome: null);
+
+            result.Success.Should().BeFalse();
+            result.AppliedCount.Should().Be(0);
+            result.RestoredCount.Should().Be(0);
+            result.ErrorMessage.Should().Contain("z_second.png");
+        }
+
+        // First file must be untouched and .backups must not have been created
+        File.ReadAllText(dst1).Should().Be("original-first");
+        File.ReadAllText(dst2).Should().Be("original-second");
+        Directory.Exists(Path.Combine(_modificationsDir, ".backups")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ApplyModificationsAsync_ActiveRobloxPids_AbortsWhenMutatingButAllowsNoOp()
+    {
+        string modFile = Path.Combine(_modificationsDir, "content", "textures", "a.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(modFile)!);
+        File.WriteAllBytes(modFile, [1, 2, 3]);
+
+        // Pre-write AppSettings.xml and matching mod file so first check is a no-op
+        ModOverlayEngine.EnsureAppSettingsXml(_versionDir, "www.roblox.com");
+        string dstFile = Path.Combine(_versionDir, "content", "textures", "a.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(dstFile)!);
+        File.WriteAllBytes(dstFile, [1, 2, 3]);
+
+        var noopResult = await _engine.ApplyModificationsAsync(
+            _modificationsDir,
+            _versionDir,
+            new[] { "content/textures/a.png" },
+            packageFileRestorerWithOutcome: null,
+            activeRobloxPids: new[] { 9999 });
+
+        noopResult.Success.Should().BeTrue();
+        noopResult.AppliedCount.Should().Be(0);
+
+        // Now modify the mod file -> mutation is required -> must abort when PID is active
+        File.WriteAllBytes(modFile, [9, 9, 9]);
+        var blockedResult = await _engine.ApplyModificationsAsync(
+            _modificationsDir,
+            _versionDir,
+            new[] { "content/textures/a.png" },
+            packageFileRestorerWithOutcome: null,
+            activeRobloxPids: new[] { 9999 });
+
+        blockedResult.Success.Should().BeFalse();
+        blockedResult.AppliedCount.Should().Be(0);
+        File.ReadAllBytes(dstFile).Should().Equal([1, 2, 3]);
+    }
+
+    [Fact]
+    public async Task ApplyModificationsAsync_PackOverlayWithTrailingSeparator_MergesAndFiltersAssets()
+    {
+        string packOverlay = Path.Combine(_tempDirectory, "PackOverlay") + Path.DirectorySeparatorChar;
+        string packSound = Path.Combine(packOverlay, "content", "sounds", "action_jump.mp3");
+        string ignoredNonAsset = Path.Combine(packOverlay, "evil.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(packSound)!);
+        File.WriteAllBytes(packSound, [10, 20]);
+        File.WriteAllBytes(ignoredNonAsset, [0x4D, 0x5A]);
+
+        var result = await _engine.ApplyModificationsAsync(
+            _modificationsDir,
+            _versionDir,
+            previousManifest: null,
+            packageFileRestorerWithOutcome: null,
+            packOverlayFolder: packOverlay);
+
+        result.Success.Should().BeTrue();
+        result.ManifestedFiles.Should().Contain("content/sounds/action_jump.mp3");
+        result.ManifestedFiles.Should().NotContain("evil.exe");
+        File.Exists(Path.Combine(_versionDir, "content", "sounds", "action_jump.mp3")).Should().BeTrue();
+        File.Exists(Path.Combine(_versionDir, "evil.exe")).Should().BeFalse();
+    }
 }

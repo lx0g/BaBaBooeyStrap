@@ -20,21 +20,8 @@ public partial class FloatingSwitcherBarWindow : Window
 {
     private sealed class PillItem
     {
-        private static readonly Brush FocusedBg = FreezeBrush(Color.FromArgb(0xCC, 0x25, 0x63, 0xEB));
-        private static readonly Brush FocusedBorder = FreezeBrush(Color.FromRgb(0x60, 0xA5, 0xFA));
-        private static readonly Brush MinimizedBg = FreezeBrush(Color.FromArgb(0x16, 0xFF, 0xFF, 0xFF));
-        private static readonly Brush NormalBg = FreezeBrush(Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF));
-        private static readonly Brush NormalBorder = FreezeBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF));
-        private static readonly Brush DimForeground = FreezeBrush(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF));
-
-        private static Brush FreezeBrush(Color color)
-        {
-            var brush = new SolidColorBrush(color);
-            brush.Freeze();
-            return brush;
-        }
-
         public required RunningRobloxInstance Instance { get; init; }
+        public required UiSkinPaletteTokens Tokens { get; init; }
         public int ProcessId => Instance.ProcessId;
         public string IndexPrefix => $"#{Instance.SlotIndex}";
         public string DisplayLabel => Instance.EffectiveLabel;
@@ -50,9 +37,15 @@ public partial class FloatingSwitcherBarWindow : Window
                 return $"{Instance.DetailLabel}\n#{Instance.SlotIndex} · {Instance.MonitorBadge} · {state}";
             }
         }
-        public Brush BackgroundBrush => Instance.IsFocused ? FocusedBg : (Instance.IsMinimized ? MinimizedBg : NormalBg);
-        public Brush BorderBrush => Instance.IsFocused ? FocusedBorder : NormalBorder;
-        public Brush ForegroundBrush => Instance.IsMinimized && !Instance.IsFocused ? DimForeground : Brushes.White;
+        public Brush BackgroundBrush => Instance.IsFocused
+            ? Tokens.AccentBrush
+            : UiSkinVisualTokens.FreezeAlpha(Tokens.TextPrimaryColor, Instance.IsMinimized ? (byte)18 : (byte)32);
+        public Brush BorderBrush => Instance.IsFocused
+            ? Tokens.AccentBrush
+            : Tokens.BorderBrush;
+        public Brush ForegroundBrush => Instance.IsFocused
+            ? Tokens.InkBrush
+            : (Instance.IsMinimized ? Tokens.TextMutedBrush : Tokens.TextPrimaryBrush);
     }
 
     private readonly IMonitorProvider _monitorProvider;
@@ -101,6 +94,30 @@ public partial class FloatingSwitcherBarWindow : Window
         InitializeComponent();
         _isCollapsed = _stateManager.Prop.FloatingBarCollapsed;
         ApplyCollapsedState();
+        ApplySkinTokens();
+    }
+
+    private UiSkinPaletteTokens ApplySkinTokens()
+    {
+        var tokens = UiSkinVisualTokens.ResolveCurrent(surfaceAlpha: 238);
+        CardBorder.Background = tokens.SurfaceBrush;
+        CardBorder.BorderBrush = tokens.BorderBrush;
+        CardBorder.BorderThickness = new Thickness(tokens.BorderThickness);
+        CardBorder.CornerRadius = new CornerRadius(tokens.CornerRadius);
+
+        var pillBg = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, tokens.IsLight ? (byte)20 : (byte)30);
+        DragHandle.Background = pillBg;
+        DragDotsText.Foreground = tokens.TextMutedBrush;
+        DividerLine.Background = tokens.BorderBrush;
+        NoInstancesLabel.Foreground = tokens.TextMutedBrush;
+
+        foreach (var btn in new[] { CollapseButton, QuickSwitcherBtn, TileMenuBtn, MinimizeAllBtn, HideBarBtn })
+        {
+            btn.Background = pillBg;
+            btn.Foreground = tokens.TextPrimaryBrush;
+        }
+
+        return tokens;
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -118,14 +135,16 @@ public partial class FloatingSwitcherBarWindow : Window
 
     public void UpdateInstances(IReadOnlyList<RunningRobloxInstance> instances)
     {
+        var tokens = ApplySkinTokens();
         _instances = instances ?? Array.Empty<RunningRobloxInstance>();
-        AccountsList.ItemsSource = _instances.Select(i => new PillItem { Instance = i }).ToList();
+        AccountsList.ItemsSource = _instances.Select(i => new PillItem { Instance = i, Tokens = tokens }).ToList();
         NoInstancesLabel.Visibility = _instances.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateCollapseLabel();
     }
 
     public void EnsureVisible()
     {
+        ApplySkinTokens();
         if (!IsVisible)
         {
             Show();

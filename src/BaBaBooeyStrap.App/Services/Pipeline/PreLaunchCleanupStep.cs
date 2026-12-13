@@ -23,6 +23,12 @@ public sealed class PreLaunchCleanupStep : IBootstrapPipelineStep
         ArgumentNullException.ThrowIfNull(context);
         ct.ThrowIfCancellationRequested();
 
+        if (context.IsTestMode)
+        {
+            _logger.Info("PreLaunchCleanupStep", "TestMode active; skipping cache cleanup.");
+            return Task.CompletedTask;
+        }
+
         var appSettings = context.AppSettings;
         if (appSettings.CleanerOptions != CleanerOptions.Never)
         {

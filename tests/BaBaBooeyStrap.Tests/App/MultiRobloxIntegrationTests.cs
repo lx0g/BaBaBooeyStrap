@@ -3,7 +3,7 @@ using System.Windows;
 using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.App.ViewModels;
 using BaBaBooeyStrap.App.Views.Dialogs;
-using BaBaBooeyStrap.App.Views.Pages;
+using BaBaBooeyStrap.App.Views;
 using BaBaBooeyStrap.Bootstrapper.Settings;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Interop;
@@ -15,6 +15,7 @@ using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.MultiInstance.Abstractions;
 using BaBaBooeyStrap.Tests.Mocks;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using Wpf.Ui.Appearance;
 using Wpf.Ui.Markup;
 
@@ -648,61 +649,90 @@ public sealed class MultiRobloxIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void AccountSettingsDialog_And_AccountsPage_InstantiateCleanlyOnStaThread()
+    public async Task AccountSettingsBridge_And_MainWindowShell_InstantiateAndRoundTripOnStaThread()
     {
-        Exception? threadEx = null;
-        string? headerText = null;
-        string? volumeText = null;
-        string? fpsText = null;
-        RobloxClientSettingsProfile? loadedProfile = null;
+        bool mainWindowBound = false;
+        string? returnedUsername = null;
+        int? returnedVolume = null;
+        int? returnedFps = null;
+        bool savedViaBridge = false;
 
-        var thread = new Thread(() =>
+        var paths = new PathProvider(_tempDir);
+        var store = new DpapiAccountStore(paths.AccountsFile);
+        var preset = RobloxClientSettingsProfile.CreateAfkLowPerfPreset();
+        preset.CustomOverrides.Add(new CustomSettingOverride { Key = "VSync", Value = "false" });
+        var acc = new RobloxAccount
         {
-            Window? host = null;
+            UserId = 9001,
+            Username = "TestPlayer",
+            Cookie = "test-cookie",
+            RobloxSettings = preset
+        };
+        store.Upsert(acc);
+
+        StaWpfRunner.Run(() =>
+        {
+            MainWindow? window = null;
             try
             {
-                _ = System.IO.Packaging.PackUriHelper.UriSchemePack;
+                var settingsMgr = new JsonManager<Settings>(paths.SettingsFile);
+                var stateMgr = new JsonManager<State>(paths.StateFile);
+                var vm = new MainWindowViewModel(settingsMgr.Prop, accountStore: store, paths: paths, stateManager: stateMgr);
+                window = new MainWindow(vm, settingsMgr, stateMgr, paths: paths, skipWebViewInit: true);
+                mainWindowBound = ReferenceEquals(window.DataContext, vm);
 
-                host = new Window();
-                host.Resources.MergedDictionaries.Add(new ThemesDictionary { Theme = ApplicationTheme.Dark });
-                host.Resources.MergedDictionaries.Add(new ControlsDictionary());
-                host.Resources.MergedDictionaries.Add(new ResourceDictionary
+                string getReq = System.Text.Json.JsonSerializer.Serialize(new
                 {
-                    Source = new Uri("pack://application:,,,/BaBaBooeyStrap;component/Resources/Styles/AppResources.xaml", UriKind.Absolute)
+                    id = "1",
+                    method = "accounts.getSettings",
+                    @params = new { accountId = acc.Id }
                 });
+                string getRaw = window.Bridge.HandleMessageAsync(getReq).GetAwaiter().GetResult();
+                using var getDoc = System.Text.Json.JsonDocument.Parse(getRaw);
+                getDoc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+                var res = getDoc.RootElement.GetProperty("result");
+                returnedUsername = res.GetProperty("username").GetString();
+                returnedVolume = res.GetProperty("profile").GetProperty("masterVolumePercent").GetInt32();
+                returnedFps = res.GetProperty("profile").GetProperty("framerateCap").GetInt32();
 
-                var vm = new MainWindowViewModel(new Settings(), paths: new PathProvider(_tempDir));
-                var page = new AccountsPage { DataContext = vm };
-                host.Content = page;
-
-                var preset = RobloxClientSettingsProfile.CreateAfkLowPerfPreset();
-                preset.CustomOverrides.Add(new CustomSettingOverride { Key = "VSync", Value = "false" });
-                var dialog = new AccountSettingsDialog("TestPlayer", preset);
-                headerText = dialog.AccountTitleText.Text;
-                volumeText = dialog.VolumeValueText.Text;
-                fpsText = dialog.FpsComboBox.Text;
-                loadedProfile = dialog.ResultProfile;
-                dialog.Close();
-            }
-            catch (Exception ex)
-            {
-                threadEx = ex;
+                string saveReq = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    id = "2",
+                    method = "accounts.saveSettings",
+                    @params = new
+                    {
+                        accountId = acc.Id,
+                        profile = new
+                        {
+                            masterVolumePercent = 15,
+                            qualityLevel = 3,
+                            framerateCap = 60,
+                            fullscreen = false,
+                            customOverrides = new[] { new { key = "VSync", value = "false" } }
+                        }
+                    }
+                });
+                string saveRaw = window.Bridge.HandleMessageAsync(saveReq).GetAwaiter().GetResult();
+                using var saveDoc = System.Text.Json.JsonDocument.Parse(saveRaw);
+                savedViaBridge = saveDoc.RootElement.GetProperty("result").GetProperty("saved").GetBoolean();
             }
             finally
             {
-                if (host != null) host.Content = null;
+                window?.ForceClose();
+                StaWpfRunner.PumpDispatcher();
             }
         });
 
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join(TimeSpan.FromSeconds(15));
+        await Task.CompletedTask;
+        mainWindowBound.Should().BeTrue();
+        returnedUsername.Should().Be("TestPlayer");
+        returnedVolume.Should().Be(0);
+        returnedFps.Should().Be(30);
+        savedViaBridge.Should().BeTrue();
 
-        threadEx.Should().BeNull();
-        headerText.Should().Contain("TestPlayer");
-        volumeText.Should().Be("0%");
-        fpsText.Should().Be("30");
-        loadedProfile.Should().NotBeNull();
+        var reloaded = store.LoadAll().Single(a => a.Id == acc.Id);
+        reloaded.RobloxSettings!.MasterVolumePercent.Should().Be(15);
+        reloaded.RobloxSettings.FramerateCap.Should().Be(60);
     }
 
     private static string? GetXmlProp(XElement properties, string name) =>

@@ -3,6 +3,9 @@ using BaBaBooeyStrap.Tests.Mocks;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
+[Trait("Tier", "Tier1")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F07")]
 public sealed class Bootstrapper_FastFlagsTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -27,9 +30,13 @@ public sealed class Bootstrapper_FastFlagsTests : IClassFixture<MockRobloxEnviro
         // Assert
         File.Exists(jsonPath).Should().BeTrue();
         string content = File.ReadAllText(jsonPath);
+        content.Should().Contain("\"FFlagDebugGraphicsPreferD3D11\": true");
+        content.Should().NotContain("\"FFlagDebugGraphicsPreferD3D11\": \"True\"");
         using var doc = JsonDocument.Parse(content);
-        doc.RootElement.GetProperty("FFlagDebugGraphicsPreferD3D11").GetString().Should().Be("True");
-        doc.RootElement.GetProperty("FIntDebugForceMSAASamples").GetString().Should().Be("4");
+        doc.RootElement.GetProperty("FFlagDebugGraphicsPreferD3D11").ValueKind.Should().Be(JsonValueKind.True);
+        doc.RootElement.GetProperty("FFlagDebugGraphicsPreferD3D11").GetBoolean().Should().BeTrue();
+        doc.RootElement.GetProperty("FIntDebugForceMSAASamples").ValueKind.Should().Be(JsonValueKind.Number);
+        doc.RootElement.GetProperty("FIntDebugForceMSAASamples").GetInt32().Should().Be(4);
     }
 
     [Fact]

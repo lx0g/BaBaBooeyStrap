@@ -1,15 +1,21 @@
 using System.Runtime.InteropServices;
+using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using System.Text;
 using System.Text.Json;
 using BaBaBooeyStrap.Core.Logging;
 
 namespace BaBaBooeyStrap.Integrations.Watcher;
 
-public sealed class ActivityWatcher : IActivityWatcher
+public sealed class ActivityWatcher : IActivityWatcher, IAsyncDisposable
 {
     private const int MaxLineBytes = 65_536;
     private const int MaxHistoryEntries = 100;
     private static readonly TimeSpan DirectoryRescanThrottle = TimeSpan.FromSeconds(1);
+    private static readonly ConcurrentDictionary<string, ActivityWatcher> ClaimedLogs = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<ActivityWatcher, long> ActivePidWatchers = new();
+    private static readonly Regex PidInFileName = new(@"(?:^|[._-])pid[_-]?(\d+)(?:[._-]|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static long _nextWatcherSequence;
 
     private readonly ILogger _logger;
     private readonly ActivityWatcherOptions _options;
@@ -18,11 +24,15 @@ public sealed class ActivityWatcher : IActivityWatcher
     private readonly List<ActivitySessionData> _history = new();
     private readonly List<byte> _carryBuffer = new();
     private readonly byte[] _readBuffer = new byte[8192];
+    private readonly HashSet<string> _rejectedLogFiles = new(StringComparer.OrdinalIgnoreCase);
 
     private CancellationTokenSource? _cts;
     private Task? _watchTask;
+    private ManualResetEventSlim? _loopExited;
     private FileSystemWatcher? _dirWatcher;
     private string? _activeFilePath;
+    private string? _watchedDirectoryNormalized;
+    private long _watcherSequence;
     private long _activeFileGeneration;
     private DateTime _activeFileCreatedUtc;
     private DateTime _activeFileLastWriteUtc;
@@ -88,6 +98,7 @@ public sealed class ActivityWatcher : IActivityWatcher
             FileSystemWatcher? oldDirWatcher;
             CancellationTokenSource? oldCts;
             Task? oldWatchTask;
+            ManualResetEventSlim? oldLoopExited;
 
             lock (_stateLock)
             {
@@ -98,6 +109,7 @@ public sealed class ActivityWatcher : IActivityWatcher
                     _byteOffset = 0;
                     _carryBuffer.Clear();
                     _discardingOverlongLine = false;
+                    _rejectedLogFiles.Clear();
                     _pendingJoin = null;
                     _currentActivity = null;
                     _inGame = false;
@@ -119,23 +131,33 @@ public sealed class ActivityWatcher : IActivityWatcher
                     if (!isDirectory)
                     {
                         _activeFilePath = logDirectoryOrFilePath;
+                        _watchedDirectoryNormalized = null;
                     }
                     else
                     {
+                        _watchedDirectoryNormalized = NormalizeDirectoryPath(logDirectoryOrFilePath);
                         SetupDirectoryWatcher(logDirectoryOrFilePath);
                     }
 
+                    if (_options.ProcessId.HasValue)
+                    {
+                        _watcherSequence = Interlocked.Increment(ref _nextWatcherSequence);
+                        ActivePidWatchers[this] = _watcherSequence;
+                    }
+
                     _cts = new CancellationTokenSource();
+                    var loopExited = new ManualResetEventSlim(false);
+                    _loopExited = loopExited;
                     _isWatching = true;
                     var token = _cts.Token;
-                    _watchTask = Task.Run(() => WatchLoopAsync(logDirectoryOrFilePath, isDirectory, token), token);
+                    _watchTask = Task.Run(() => WatchLoopAsync(logDirectoryOrFilePath, isDirectory, loopExited, token), token);
                     return;
                 }
 
-                DetachWatchResourcesLocked(out oldDirWatcher, out oldCts, out oldWatchTask);
+                DetachWatchResourcesLocked(out oldDirWatcher, out oldCts, out oldWatchTask, out oldLoopExited);
             }
 
-            CleanupDetachedWatchResources(oldDirWatcher, oldCts, oldWatchTask);
+            CleanupDetachedWatchResources(oldDirWatcher, oldCts, oldLoopExited);
         }
     }
 
@@ -143,22 +165,41 @@ public sealed class ActivityWatcher : IActivityWatcher
     {
         FileSystemWatcher? dirWatcher;
         CancellationTokenSource? cts;
-        Task? watchTask;
+        ManualResetEventSlim? loopExited;
 
         lock (_stateLock)
         {
-            DetachWatchResourcesLocked(out dirWatcher, out cts, out watchTask);
+            DetachWatchResourcesLocked(out dirWatcher, out cts, out _, out loopExited);
         }
 
-        CleanupDetachedWatchResources(dirWatcher, cts, watchTask);
+        CleanupDetachedWatchResources(dirWatcher, cts, loopExited);
+    }
+
+    public async Task StopWatchingAsync()
+    {
+        FileSystemWatcher? dirWatcher;
+        CancellationTokenSource? cts;
+        Task? watchTask;
+        ManualResetEventSlim? loopExited;
+
+        lock (_stateLock)
+        {
+            DetachWatchResourcesLocked(out dirWatcher, out cts, out watchTask, out loopExited);
+        }
+
+        await CleanupDetachedWatchResourcesAsync(dirWatcher, cts, watchTask, loopExited).ConfigureAwait(false);
     }
 
     private void DetachWatchResourcesLocked(
         out FileSystemWatcher? dirWatcher,
         out CancellationTokenSource? cts,
-        out Task? watchTask)
+        out Task? watchTask,
+        out ManualResetEventSlim? loopExited)
     {
         _isWatching = false;
+        ActivePidWatchers.TryRemove(this, out _);
+        if (_options.ProcessId.HasValue && _activeFilePath is not null)
+            ClaimedLogs.TryRemove(new KeyValuePair<string, ActivityWatcher>(_activeFilePath, this));
 
         dirWatcher = _dirWatcher;
         _dirWatcher = null;
@@ -168,12 +209,47 @@ public sealed class ActivityWatcher : IActivityWatcher
 
         watchTask = _watchTask;
         _watchTask = null;
+
+        loopExited = _loopExited;
+        _loopExited = null;
     }
 
     private void CleanupDetachedWatchResources(
         FileSystemWatcher? dirWatcher,
         CancellationTokenSource? cts,
-        Task? watchTask)
+        ManualResetEventSlim? loopExited)
+    {
+        if (dirWatcher != null)
+        {
+            try
+            {
+                dirWatcher.EnableRaisingEvents = false;
+                dirWatcher.Dispose();
+            }
+            catch { }
+        }
+
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            if (loopExited != null && !_isInsideWatchLoop.Value)
+            {
+                try { loopExited.Wait(TimeSpan.FromSeconds(2)); } catch (ObjectDisposedException) { }
+            }
+            try { cts.Dispose(); } catch { }
+        }
+
+        if (loopExited != null)
+        {
+            try { loopExited.Dispose(); } catch { }
+        }
+    }
+
+    private async Task CleanupDetachedWatchResourcesAsync(
+        FileSystemWatcher? dirWatcher,
+        CancellationTokenSource? cts,
+        Task? watchTask,
+        ManualResetEventSlim? loopExited)
     {
         if (dirWatcher != null)
         {
@@ -190,9 +266,14 @@ public sealed class ActivityWatcher : IActivityWatcher
             try { cts.Cancel(); } catch { }
             if (watchTask != null && !_isInsideWatchLoop.Value && Task.CurrentId != watchTask.Id)
             {
-                try { watchTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+                try { await watchTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
             }
             try { cts.Dispose(); } catch { }
+        }
+
+        if (loopExited != null)
+        {
+            try { loopExited.Dispose(); } catch { }
         }
     }
 
@@ -238,6 +319,18 @@ public sealed class ActivityWatcher : IActivityWatcher
         {
             if (_disposed || !_isWatching) return;
 
+            if (_rejectedLogFiles.Contains(candidatePath)) return;
+
+            // Defer non-PID directory matching to ResolveTargetFile when ProcessStartedUtc is active
+            // so concurrent launches disambiguate strictly by CreationTimeUtc & watcher rank.
+            if (_options.ProcessId.HasValue &&
+                _options.ProcessStartedUtc.HasValue &&
+                !PidInFileName.IsMatch(fileName))
+            {
+                _dirRescanRequested = true;
+                return;
+            }
+
             if (_activeFilePath != null && string.Equals(_activeFilePath, candidatePath, StringComparison.OrdinalIgnoreCase))
             {
                 return;
@@ -265,7 +358,7 @@ public sealed class ActivityWatcher : IActivityWatcher
                                info.LastWriteTimeUtc > _activeFileLastWriteUtc ||
                                (info.LastWriteTimeUtc == _activeFileLastWriteUtc &&
                                 info.CreationTimeUtc >= _activeFileCreatedUtc);
-                if (isNewer)
+                if (isNewer && TryClaimLog(info))
                 {
                     _activeFilePath = candidatePath;
                     _activeFileLastWriteUtc = info.LastWriteTimeUtc;
@@ -275,6 +368,29 @@ public sealed class ActivityWatcher : IActivityWatcher
             }
             catch { }
         }
+    }
+
+    private bool IsEligibleLog(FileInfo info)
+    {
+        if (_rejectedLogFiles.Contains(info.FullName)) return false;
+        if (_options.ProcessId is not { } pid) return true;
+        if (!info.Name.Contains("Player", StringComparison.OrdinalIgnoreCase)) return false;
+        if (ClaimedLogs.TryGetValue(info.FullName, out var owner) && !ReferenceEquals(owner, this)) return false;
+        var match = PidInFileName.Match(info.Name);
+        if (match.Success && (!int.TryParse(match.Groups[1].Value, out int filePid) || filePid != pid)) return false;
+        if (_options.ProcessStartedUtc is not { } start) return true;
+        if (info.CreationTimeUtc < start.AddSeconds(-2)) return false;
+        if (_options.LaunchMatchWindow > TimeSpan.Zero && info.CreationTimeUtc > start + _options.LaunchMatchWindow) return false;
+        return true;
+    }
+
+    private bool TryClaimLog(FileInfo info)
+    {
+        if (_options.ProcessId is null) return true;
+        if (!IsEligibleLog(info) || !ReferenceEquals(ClaimedLogs.GetOrAdd(info.FullName, this), this)) return false;
+        if (_activeFilePath is not null && !string.Equals(_activeFilePath, info.FullName, StringComparison.OrdinalIgnoreCase))
+            ClaimedLogs.TryRemove(new KeyValuePair<string, ActivityWatcher>(_activeFilePath, this));
+        return true;
     }
 
     private (string? FilePath, long Generation) ResolveTargetFile(string path, bool isDirectory)
@@ -332,10 +448,76 @@ public sealed class ActivityWatcher : IActivityWatcher
 
             var candidates = playerLogs.Length > 0 ? playerLogs : files;
 
+            if (_options.ProcessId is { } pid && _options.ProcessStartedUtc is { } startedUtc)
+            {
+                FileInfo? explicitPidMatch = null;
+                var eligibleNonPid = new List<FileInfo>();
+
+                foreach (string file in candidates)
+                {
+                    var fi = new FileInfo(file);
+                    if (!IsEligibleLog(fi)) continue;
+
+                    bool recentEnough = (DateTime.UtcNow - fi.LastWriteTimeUtc) <= _options.DirectoryScanWindow ||
+                                        fi.CreationTimeUtc >= _watchStartUtc.AddSeconds(-2);
+                    if (!recentEnough) continue;
+
+                    var pidMatch = PidInFileName.Match(fi.Name);
+                    if (pidMatch.Success && int.TryParse(pidMatch.Groups[1].Value, out int filePid) && filePid == pid)
+                    {
+                        if (explicitPidMatch == null || CompareFileRecency(fi, explicitPidMatch) > 0)
+                        {
+                            explicitPidMatch = fi;
+                        }
+                    }
+                    else
+                    {
+                        eligibleNonPid.Add(fi);
+                    }
+                }
+
+                FileInfo? selected = explicitPidMatch;
+                if (selected == null && eligibleNonPid.Count > 0)
+                {
+                    var ordered = eligibleNonPid
+                        .OrderBy(fi => fi.CreationTimeUtc)
+                        .ThenBy(fi => fi.LastWriteTimeUtc)
+                        .ThenBy(fi => fi.FullName, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    int rank = ComputeConcurrentWatcherRank(startedUtc);
+                    if (rank < ordered.Count)
+                    {
+                        selected = ordered[rank];
+                    }
+                    else if ((DateTime.UtcNow - _watchStartUtc) >= _options.ConcurrentYieldGrace)
+                    {
+                        selected = ordered[^1];
+                    }
+                }
+
+                if (selected != null)
+                {
+                    lock (_stateLock)
+                    {
+                        if (_isWatching && _activeFilePath == null && TryClaimLog(selected))
+                        {
+                            _activeFilePath = selected.FullName;
+                            _activeFileLastWriteUtc = selected.LastWriteTimeUtc;
+                            _activeFileCreatedUtc = selected.CreationTimeUtc;
+                            _activeFileGeneration++;
+                        }
+                    }
+                }
+
+                lock (_stateLock) return (_activeFilePath, _activeFileGeneration);
+            }
+
             FileInfo? newest = null;
             foreach (string file in candidates)
             {
                 var fi = new FileInfo(file);
+                if (!IsEligibleLog(fi)) continue;
                 if (newest == null || CompareFileRecency(fi, newest) > 0)
                 {
                     newest = fi;
@@ -357,7 +539,7 @@ public sealed class ActivityWatcher : IActivityWatcher
                               (newest.LastWriteTimeUtc == _activeFileLastWriteUtc &&
                                newest.CreationTimeUtc > _activeFileCreatedUtc)));
 
-                        if (isNewerThanActive)
+                        if (_isWatching && isNewerThanActive && TryClaimLog(newest))
                         {
                             _activeFilePath = newest.FullName;
                             _activeFileLastWriteUtc = newest.LastWriteTimeUtc;
@@ -374,7 +556,58 @@ public sealed class ActivityWatcher : IActivityWatcher
         lock (_stateLock) return (_activeFilePath, _activeFileGeneration);
     }
 
-    private async Task WatchLoopAsync(string configuredPath, bool isDirectory, CancellationToken ct)
+    private int ComputeConcurrentWatcherRank(DateTime myStartUtc)
+    {
+        string? myDir = _watchedDirectoryNormalized;
+        int rank = 0;
+
+        foreach (var kvp in ActivePidWatchers)
+        {
+            var other = kvp.Key;
+            if (ReferenceEquals(other, this)) continue;
+
+            DateTime? otherStart;
+            long otherSeq = kvp.Value;
+            lock (other._stateLock)
+            {
+                if (!other._isWatching || other._disposed || other._activeFilePath != null)
+                {
+                    continue;
+                }
+
+                if (!string.Equals(other._watchedDirectoryNormalized, myDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                otherStart = other._options.ProcessStartedUtc;
+            }
+
+            if (!otherStart.HasValue) continue;
+
+            if (otherStart.Value < myStartUtc ||
+                (otherStart.Value == myStartUtc && otherSeq < _watcherSequence))
+            {
+                rank++;
+            }
+        }
+
+        return rank;
+    }
+
+    private static string NormalizeDirectoryPath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+    }
+
+    private async Task WatchLoopAsync(string configuredPath, bool isDirectory, ManualResetEventSlim loopExited, CancellationToken ct)
     {
         _isInsideWatchLoop.Value = true;
         string? lastTargetFile = null;
@@ -384,13 +617,16 @@ public sealed class ActivityWatcher : IActivityWatcher
         {
             while (!ct.IsCancellationRequested)
             {
+                bool rejectedMidLoop = false;
                 try
                 {
                     var (targetFile, generation) = ResolveTargetFile(configuredPath, isDirectory);
                     if (generation != lastGeneration ||
                         !string.Equals(lastTargetFile, targetFile, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (!string.IsNullOrEmpty(lastTargetFile) && File.Exists(lastTargetFile))
+                        if (!string.IsNullOrEmpty(lastTargetFile) &&
+                            File.Exists(lastTargetFile) &&
+                            !IsLogRejected(lastTargetFile))
                         {
                             ReadAvailableLines(lastTargetFile);
                         }
@@ -410,6 +646,15 @@ public sealed class ActivityWatcher : IActivityWatcher
                     if (!string.IsNullOrEmpty(targetFile) && File.Exists(targetFile))
                     {
                         ReadAvailableLines(targetFile);
+                        lock (_stateLock)
+                        {
+                            if (isDirectory && _activeFilePath == null && lastTargetFile != null)
+                            {
+                                lastTargetFile = null;
+                                lastGeneration = _activeFileGeneration;
+                                rejectedMidLoop = true;
+                            }
+                        }
                     }
                 }
                 catch (OperationCanceledException)
@@ -419,6 +664,11 @@ public sealed class ActivityWatcher : IActivityWatcher
                 catch (Exception ex)
                 {
                     _logger.Debug("ActivityWatcher", $"Watch loop iteration warning: {ex.Message}");
+                }
+
+                if (rejectedMidLoop)
+                {
+                    continue;
                 }
 
                 try
@@ -434,6 +684,15 @@ public sealed class ActivityWatcher : IActivityWatcher
         finally
         {
             _isInsideWatchLoop.Value = false;
+            try { loopExited.Set(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private bool IsLogRejected(string path)
+    {
+        lock (_stateLock)
+        {
+            return _rejectedLogFiles.Contains(path);
         }
     }
 
@@ -532,6 +791,13 @@ public sealed class ActivityWatcher : IActivityWatcher
                 try
                 {
                     ProcessLine(line);
+                    lock (_stateLock)
+                    {
+                        if (_activeFilePath == null || _rejectedLogFiles.Contains(filePath))
+                        {
+                            break;
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -595,6 +861,37 @@ public sealed class ActivityWatcher : IActivityWatcher
         {
             lock (_stateLock)
             {
+                if (_options.ExpectedUserId is { } expectedUid &&
+                    !string.IsNullOrWhiteSpace(userId) &&
+                    long.TryParse(userId, out long actualUid) &&
+                    actualUid > 0 &&
+                    actualUid != expectedUid)
+                {
+                    if (_activeFilePath != null)
+                    {
+                        _rejectedLogFiles.Add(_activeFilePath);
+                        ClaimedLogs.TryRemove(new KeyValuePair<string, ActivityWatcher>(_activeFilePath, this));
+                    }
+
+                    _logger.Debug("ActivityWatcher",
+                        $"ExpectedUserId mismatch ({actualUid} != {expectedUid}); releasing log '{_activeFilePath}' and rescanning.");
+
+                    _activeFilePath = null;
+                    _activeFileCreatedUtc = DateTime.MinValue;
+                    _activeFileLastWriteUtc = DateTime.MinValue;
+                    _activeFileGeneration++;
+                    _byteOffset = 0;
+                    _carryBuffer.Clear();
+                    _discardingOverlongLine = false;
+                    _pendingJoin = null;
+                    _currentActivity = null;
+                    _inGame = false;
+                    _teleportPending = false;
+                    _reservedTeleportMarker = false;
+                    _dirRescanRequested = true;
+                    return;
+                }
+
                 var target = _pendingJoin ?? _currentActivity;
                 if (target != null)
                 {
@@ -889,16 +1186,34 @@ public sealed class ActivityWatcher : IActivityWatcher
     {
         FileSystemWatcher? dirWatcher;
         CancellationTokenSource? cts;
-        Task? watchTask;
+        ManualResetEventSlim? loopExited;
 
         lock (_stateLock)
         {
             if (_disposed) return;
             _disposed = true;
-            DetachWatchResourcesLocked(out dirWatcher, out cts, out watchTask);
+            DetachWatchResourcesLocked(out dirWatcher, out cts, out _, out loopExited);
         }
 
-        CleanupDetachedWatchResources(dirWatcher, cts, watchTask);
+        CleanupDetachedWatchResources(dirWatcher, cts, loopExited);
+        GC.SuppressFinalize(this);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        FileSystemWatcher? dirWatcher;
+        CancellationTokenSource? cts;
+        Task? watchTask;
+        ManualResetEventSlim? loopExited;
+
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            DetachWatchResourcesLocked(out dirWatcher, out cts, out watchTask, out loopExited);
+        }
+
+        await CleanupDetachedWatchResourcesAsync(dirWatcher, cts, watchTask, loopExited).ConfigureAwait(false);
         GC.SuppressFinalize(this);
     }
 }

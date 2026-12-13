@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.MultiInstance.Abstractions;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.MultiInstance;
 
@@ -387,5 +388,55 @@ public sealed class ProcessSupervisorTests
 
         hwnd.Should().Be(nint.Zero);
         sw.ElapsedMilliseconds.Should().BeInRange(80, 500);
+    }
+
+    [Fact]
+    public void ProcessNamesConstructor_NormalizesDeduplicatesAndRejectsInvalidNames()
+    {
+        var supervisor = new ProcessSupervisor(null, ["RobloxPlayerBeta.exe", "RobloxStudioBeta", "robloxplayerbeta"]);
+        supervisor.ProcessNames.Should().Equal("RobloxPlayerBeta", "RobloxStudioBeta");
+
+        Action emptyList = () => _ = new ProcessSupervisor(null, Array.Empty<string>());
+        emptyList.Should().Throw<ArgumentException>();
+
+        Action blankItem = () => _ = new ProcessSupervisor(null, ["RobloxPlayerBeta", "   "]);
+        blankItem.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task WaitForClientReadyAsync_NativeTestWindow_DetectsResponsiveMessagePump()
+    {
+        using var nativeWindow = new E2eNativeTestWindow("ReadinessProbeWindow", visible: true);
+        var supervisor = new ProcessSupervisor();
+
+        var result = await supervisor.WaitForClientReadyAsync(
+            nativeWindow.ProcessId,
+            new ClientReadinessOptions(
+                Timeout: TimeSpan.FromSeconds(2),
+                PollInterval: TimeSpan.FromMilliseconds(25),
+                RequireRobloxWindowClass: false,
+                WindowValidator: hwnd => hwnd == nativeWindow.Hwnd));
+
+        result.Ready.Should().BeTrue();
+        result.MainWindowHandle.Should().Be(nativeWindow.Hwnd);
+        result.MessagePumpResponsive.Should().BeTrue();
+        result.TimedOut.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task WaitForClientReadyAsync_UnresponsiveWindowProbe_TimesOutCleanly()
+    {
+        var supervisor = new ProcessSupervisor(
+            clientWindowProbe: () => [new ClientWindowInfo(777, 0x1234, true)],
+            processNames: ["RobloxPlayerBeta"],
+            responsivenessProbe: (_, _) => false);
+
+        var result = await supervisor.WaitForClientReadyAsync(
+            pid: 777,
+            new ClientReadinessOptions(Timeout: TimeSpan.FromMilliseconds(90), PollInterval: TimeSpan.FromMilliseconds(20)));
+
+        result.Ready.Should().BeFalse();
+        result.TimedOut.Should().BeTrue();
+        result.MessagePumpResponsive.Should().BeFalse();
     }
 }

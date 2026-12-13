@@ -11,7 +11,9 @@
     <AssemblyName>BaBaBooeyStrap</AssemblyName>
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <ApplicationManifest>Properties\app.manifest</ApplicationManifest>
     <ApplicationIcon>Resources\Icons\BaBaBooeyStrap.ico</ApplicationIcon>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
 
     <Description>Daily production Roblox bootstrapper with Fishstrap features and preemptive multi-instance engine</Description>
   </PropertyGroup>
@@ -41,6 +43,7 @@
     <Resource Include="Resources\Icons\**\*" />
     <EmbeddedResource Include="Resources\Themes\**\*" />
     <EmbeddedResource Include="Resources\Localization\**\*.json" />
+    <EmbeddedResource Include="Resources\WebUI\index.html" LogicalName="BaBaBooeyStrap.WebUI.index.html" />
   </ItemGroup>
 
 </Project>

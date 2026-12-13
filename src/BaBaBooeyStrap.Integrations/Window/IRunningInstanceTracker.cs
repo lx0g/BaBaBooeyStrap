@@ -21,6 +21,17 @@ public interface IRunningInstanceTracker : IDisposable
 
     void Start();
     void Stop();
+    Task StartAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        Start();
+        return Task.CompletedTask;
+    }
+    Task StopAsync(CancellationToken ct = default)
+    {
+        Stop();
+        return Task.CompletedTask;
+    }
     void RefreshNow();
 
     void RegisterLaunchedAccount(int pid, RobloxAccount account);

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using BaBaBooeyStrap.Bootstrapper.Deployment.Abstractions;
 using BaBaBooeyStrap.Bootstrapper.Deployment.Models;
@@ -187,5 +188,50 @@ public class DeploymentManifestParser : IDeploymentManifestParser
 
         string manifestContent = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
         return Parse(manifestContent);
+    }
+
+    public async Task<IReadOnlyList<PackageRecord>> FetchAndParseWithFallbackAsync(
+        IReadOnlyList<string> cdnBaseUrls,
+        string versionGuid,
+        HttpClient client,
+        string channel = "production",
+        string cdnExtension = "",
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(cdnBaseUrls);
+        ArgumentException.ThrowIfNullOrWhiteSpace(versionGuid);
+        ArgumentNullException.ThrowIfNull(client);
+
+        var mirrors = cdnBaseUrls
+            .Where(u => !string.IsNullOrWhiteSpace(u))
+            .Select(u => u.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (mirrors.Count == 0)
+        {
+            throw new ArgumentException("At least one CDN base URL is required.", nameof(cdnBaseUrls));
+        }
+
+        Exception? lastError = null;
+        foreach (string mirror in mirrors)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                return await FetchAndParseAsync(mirror, versionGuid, client, channel, cdnExtension, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+            }
+        }
+
+        ExceptionDispatchInfo.Capture(lastError!).Throw();
+        return Array.Empty<PackageRecord>();
     }
 }

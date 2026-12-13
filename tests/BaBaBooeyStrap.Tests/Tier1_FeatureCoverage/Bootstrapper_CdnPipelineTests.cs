@@ -1,10 +1,17 @@
+using BaBaBooeyStrap.App.Services.Pipeline;
 using BaBaBooeyStrap.Bootstrapper.Deployment;
 using BaBaBooeyStrap.Bootstrapper.Deployment.Models;
+using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
+using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Tests.Mocks;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
+[Trait("Tier", "Tier1")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F04")]
 public sealed class Bootstrapper_CdnPipelineTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -105,29 +112,34 @@ public sealed class Bootstrapper_CdnPipelineTests : IClassFixture<MockRobloxEnvi
     public async Task F10_DeployInfo_ResolveVersion_ParsesJsonPayload()
     {
         // Arrange
-        const string cdnHost = "https://clientsettingscdn.roblox.com";
+        using var sandbox = new TestSandboxPaths();
         const string versionGuid = "version-4ea8e85481e34f46";
         const string versionNumber = "0.640.0.12345";
 
-        var handler = new MockHttpMessageHandler()
-            .SetupChannelVersionWorkflow("live", versionGuid, versionNumber);
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("clientsettings.roblox.com/v2/client-version/WindowsPlayer")
+            .RespondWithJson(new { version = versionNumber, clientVersionUpload = versionGuid });
+        handler.WhenGet("https://setup.rbxcdn.com/versionStudio")
+            .RespondWithString("version-012732894899482c");
+
         using var client = handler.ToHttpClient();
+        var selector = new CdnMirrorSelector(client);
+        var settingsMgr = new SettingsStore(sandbox.SettingsFile);
+        var stateMgr = new JsonManager<State>(sandbox.StateFile);
+        var robloxStateMgr = new JsonManager<RobloxState>(sandbox.RobloxStateFile);
+        var step = new VersionCheckStep(sandbox, settingsMgr, stateMgr, robloxStateMgr, client, Logger.Current, selector);
+        var context = new BootstrapPipelineContext(new LaunchSettings(), settingsMgr.Prop, isStudio: false);
 
         // Act
-        string url = $"{cdnHost}/v2/client-version/WindowsPlayer/channel/live";
-        string json = await client.GetStringAsync(url);
-        using var doc = JsonDocument.Parse(json);
-
-        var deployInfo = new DeployInfo
-        {
-            Version = doc.RootElement.GetProperty("version").GetString()!,
-            ClientVersionUpload = doc.RootElement.GetProperty("clientVersionUpload").GetString()!,
-            BootstrapperVersion = "1.0.0"
-        };
+        await step.ExecuteAsync(context);
 
         // Assert
-        deployInfo.ClientVersionUpload.Should().Be(versionGuid);
-        deployInfo.Version.Should().Be(versionNumber);
+        context.FailureReason.Should().BeNull();
+        context.ResolvedVersionGuid.Should().Be(versionGuid);
+        context.LatestVersion.Should().Be(versionNumber);
+        context.RequiresDownload.Should().BeTrue();
+        context.CdnBaseUrl.Should().Be("https://setup.rbxcdn.com");
+        context.CdnMirrors.Should().NotBeNullOrEmpty();
     }
 
     [Fact]
@@ -235,19 +247,30 @@ public sealed class Bootstrapper_CdnPipelineTests : IClassFixture<MockRobloxEnvi
     }
 
     [Fact]
-    public void F11_PackageDownloader_SkipExisting_DetectsAlreadyInstalledVersion()
+    public async Task F11_PackageDownloader_SkipExisting_DetectsAlreadyInstalledVersion()
     {
         // Arrange
-        const string versionGuid = "version-already-installed";
-        string existingDir = _env.CreateDummyRobloxInstallation(versionGuid);
+        using var sandbox = new TestSandboxPaths();
+        const string versionGuid = "version-cached-md5-hit";
+        byte[] pkgPayload = Encoding.UTF8.GetBytes("CachedValidPackageContent");
+        string md5 = Convert.ToHexString(MD5.HashData(pkgPayload)).ToLowerInvariant();
+
+        string downloadDir = Path.Combine(sandbox.Downloads, versionGuid);
+        Directory.CreateDirectory(downloadDir);
+        string cachedPath = Path.Combine(downloadDir, "RobloxApp.zip");
+        await File.WriteAllBytesAsync(cachedPath, pkgPayload);
+
+        var handler = new MockHttpMessageHandler();
+        using var client = handler.ToHttpClient();
+        var downloader = new PackageDownloader();
+        var descriptors = new[] { new PackageRecord("RobloxApp.zip", md5, pkgPayload.Length, pkgPayload.Length) };
 
         // Act
-        bool exists = Directory.Exists(existingDir) &&
-                      File.Exists(Path.Combine(existingDir, "RobloxPlayerBeta.exe")) &&
-                      File.Exists(Path.Combine(existingDir, "version.txt"));
+        var result = await downloader.DownloadPackagesAsync(client, "https://setup.rbxcdn.com", versionGuid, descriptors, downloadDir);
 
-        // Assert
-        exists.Should().BeTrue();
+        // Assert: MD5 cache hit skips HTTP completely
+        result.Should().ContainSingle().Which.Should().Be(cachedPath);
+        handler.RecordedRequests.Should().BeEmpty();
     }
 
     [Fact]

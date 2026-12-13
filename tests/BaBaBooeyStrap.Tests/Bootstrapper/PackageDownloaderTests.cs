@@ -178,4 +178,75 @@ public sealed class PackageDownloaderTests : IDisposable
 
         await act.Should().ThrowAsync<OperationCanceledException>();
     }
+
+    [Fact]
+    public async Task DownloadPackagesWithFallbackAsync_Mirror1Returns404AndCorruptMd5_RotatesToMirror2AndSucceeds()
+    {
+        const string mirror1 = "https://setup.rbxcdn.com";
+        const string mirror2 = "https://setup-cf.rbxcdn.com";
+        const string versionGuid = "version-mirror-failover";
+
+        byte[] payload1 = Encoding.UTF8.GetBytes("ValidPackageOnePayload_12345");
+        byte[] payload2 = Encoding.UTF8.GetBytes("ValidPackageTwoPayload_67890");
+        byte[] corruptPayload2 = Encoding.UTF8.GetBytes("CorruptPackageTwoPayload_XXXX");
+        string md5_1 = Convert.ToHexString(MD5.HashData(payload1)).ToLowerInvariant();
+        string md5_2 = Convert.ToHexString(MD5.HashData(payload2)).ToLowerInvariant();
+
+        var packages = new List<PackageRecord>
+        {
+            new("RobloxApp.zip", md5_1, payload1.Length, payload1.Length),
+            new("content-fonts.zip", md5_2, payload2.Length, payload2.Length)
+        };
+
+        var handler = new MockHttpMessageHandler();
+        // Mirror 1: 404 for pkg1, corrupt MD5 for pkg2
+        handler.SetupRoute($"{mirror1}/{versionGuid}-RobloxApp.zip", () => new HttpResponseMessage(HttpStatusCode.NotFound));
+        handler.SetupRoute($"{mirror1}/{versionGuid}-content-fonts.zip", () => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(corruptPayload2)
+        });
+
+        // Mirror 2: valid responses for both
+        handler.SetupRoute($"{mirror2}/{versionGuid}-RobloxApp.zip", () => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(payload1)
+        });
+        handler.SetupRoute($"{mirror2}/{versionGuid}-content-fonts.zip", () => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(payload2)
+        });
+
+        using var client = handler.ToHttpClient();
+        var reports = new List<PackageDownloadProgress>();
+        var progress = new SyncProgress<PackageDownloadProgress>(p => { lock (reports) reports.Add(p); });
+
+        var paths = await _downloader.DownloadPackagesWithFallbackAsync(
+            client,
+            [mirror1, mirror2],
+            versionGuid,
+            packages,
+            _tempDirectory,
+            progress,
+            maxDegreeOfParallelism: 1);
+
+        paths.Should().HaveCount(2);
+        File.ReadAllBytes(Path.Combine(_tempDirectory, "RobloxApp.zip")).Should().BeEquivalentTo(payload1);
+        File.ReadAllBytes(Path.Combine(_tempDirectory, "content-fonts.zip")).Should().BeEquivalentTo(payload2);
+
+        long prevBytes = 0;
+        double prevPct = 0;
+        foreach (var r in reports)
+        {
+            r.DownloadedBytes.Should().BeGreaterThanOrEqualTo(prevBytes);
+            r.ProgressPercentage.Should().BeGreaterThanOrEqualTo(prevPct);
+            prevBytes = r.DownloadedBytes;
+            prevPct = r.ProgressPercentage;
+        }
+        reports.Last().ProgressPercentage.Should().Be(100.0);
+    }
+
+    private sealed class SyncProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
+    }
 }

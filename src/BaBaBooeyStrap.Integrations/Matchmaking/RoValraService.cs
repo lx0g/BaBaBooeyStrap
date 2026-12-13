@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -7,6 +8,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using BaBaBooeyStrap.Core.Logging;
+using BaBaBooeyStrap.Core.Networking;
 
 namespace BaBaBooeyStrap.Integrations.Matchmaking;
 
@@ -25,10 +27,6 @@ public sealed class RoValraService : IRoValraService, IDisposable
     private readonly record struct CacheEntry<T>(T Value, DateTime ExpiresUtc);
     private readonly record struct IpInfoLookup(bool Success, bool IsBogon, string City, string Region, string Country, double Latitude, double Longitude);
     private readonly record struct DataCenterEndpoint(string Country, double Latitude, double Longitude);
-    private readonly record struct LivePublicServerInfo(string Id, int Playing, int MaxPlayers)
-    {
-        public int AvailableSlots => Math.Max(0, MaxPlayers - Playing);
-    }
 
     private static readonly Dictionary<string, string> CountryNameToIso = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -78,6 +76,8 @@ public sealed class RoValraService : IRoValraService, IDisposable
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly IPingProbe? _pingProbe;
+    private readonly Func<string, int, int, CancellationToken, Task<int?>>? _tcpRttProbe;
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>>? _dnsResolver;
     private readonly ILogger _logger;
     private readonly double? _clientLatitude;
     private readonly double? _clientLongitude;
@@ -91,28 +91,50 @@ public sealed class RoValraService : IRoValraService, IDisposable
     private int _disposed;
 
     public RoValraService(
+        IAppHttpClientFactory httpClientFactory,
+        IPingProbe? pingProbe = null,
+        ILogger? logger = null,
+        double? clientLatitude = null,
+        double? clientLongitude = null)
+        : this(
+            (httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory))).CreateClient(AppHttpClientNames.RobloxApi),
+            pingProbe,
+            logger,
+            clientLatitude,
+            clientLongitude)
+    {
+    }
+
+    public RoValraService(
         HttpClient? httpClient = null,
         IPingProbe? pingProbe = null,
         ILogger? logger = null,
         double? clientLatitude = null,
         double? clientLongitude = null)
+        : this(httpClient, pingProbe, logger, clientLatitude, clientLongitude, tcpRttProbe: null, dnsResolver: null)
     {
-        if (httpClient != null)
-        {
-            _httpClient = httpClient;
-            _ownsHttpClient = false;
-        }
-        else
-        {
-            var handler = new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(10) };
-            _httpClient = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(5) };
-            _ownsHttpClient = true;
-        }
+    }
+
+    internal RoValraService(
+        HttpClient? httpClient,
+        IPingProbe? pingProbe,
+        ILogger? logger,
+        double? clientLatitude,
+        double? clientLongitude,
+        Func<string, int, int, CancellationToken, Task<int?>>? tcpRttProbe,
+        Func<string, CancellationToken, Task<IPAddress[]>>? dnsResolver = null)
+    {
+        _httpClient = httpClient ?? AppHttpClientFactory.Shared.CreateClient(AppHttpClientNames.RobloxApi);
+        _ownsHttpClient = false;
         _pingProbe = pingProbe;
+        _tcpRttProbe = tcpRttProbe;
+        _dnsResolver = dnsResolver;
         _logger = logger ?? Logger.Current;
         _clientLatitude = clientLatitude;
         _clientLongitude = clientLongitude;
     }
+
+    internal HttpClient HttpClientForTest => _httpClient;
 
     public void Dispose()
     {
@@ -609,9 +631,338 @@ public sealed class RoValraService : IRoValraService, IDisposable
         return results;
     }
 
-    private async Task<Dictionary<string, LivePublicServerInfo>> GetLivePublicServersAsync(long placeId, CancellationToken ct)
+    public async Task<IReadOnlyList<PublicServerInfo>> GetPublicServersAsync(long placeId, CancellationToken ct = default)
     {
-        var liveServers = new Dictionary<string, LivePublicServerInfo>(StringComparer.OrdinalIgnoreCase);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(placeId);
+        var servers = await GetLivePublicServersAsync(placeId, ct).ConfigureAwait(false);
+        return servers.Values.ToArray();
+    }
+
+    public async Task<ServerBrowserPage> BrowsePublicServersAsync(
+        long placeId,
+        ServerBrowserQuery? query = null,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(placeId);
+        ct.ThrowIfCancellationRequested();
+
+        var effective = query ?? new ServerBrowserQuery();
+        int limit = Math.Clamp(effective.LimitPerPage, 10, 100);
+        int maxPages = Math.Clamp(effective.MaxPages, 1, 10);
+        int minSlots = Math.Max(0, effective.MinAvailableSlots);
+        string sortOrder = effective.SortOrder == ServerBrowserSortOrder.Asc ? "Asc" : "Desc";
+        string excludeFull = effective.ExcludeFullGames ? "true" : "false";
+
+        var seen = new Dictionary<string, PublicServerBrowserEntry>(StringComparer.OrdinalIgnoreCase);
+        string? cursor = effective.Cursor;
+        int pagesFetched = 0;
+
+        try
+        {
+            for (int page = 0; page < maxPages; page++)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                string url = $"https://games.roblox.com/v1/games/{placeId}/servers/0?sortOrder={sortOrder}&excludeFullGames={excludeFull}&limit={limit}";
+                if (!string.IsNullOrWhiteSpace(cursor))
+                {
+                    url += $"&cursor={Uri.EscapeDataString(cursor)}";
+                }
+
+                var (ok, json) = await FetchJsonCappedAsync(url, ct).ConfigureAwait(false);
+                if (!ok || json == null)
+                {
+                    break;
+                }
+
+                pagesFetched++;
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var entry in data.EnumerateArray())
+                    {
+                        string? id = entry.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+                        if (string.IsNullOrWhiteSpace(id)) continue;
+
+                        int playing = entry.TryGetProperty("playing", out var playingProp) && playingProp.TryGetInt32(out int p) ? p : 0;
+                        int maxPlayers = entry.TryGetProperty("maxPlayers", out var maxProp) && maxProp.TryGetInt32(out int m) ? m : 0;
+                        if (maxPlayers <= 0) continue;
+
+                        int availableSlots = Math.Max(0, maxPlayers - playing);
+                        if (effective.ExcludeFullGames && availableSlots <= 0) continue;
+                        if (availableSlots < minSlots) continue;
+
+                        int? ping = entry.TryGetProperty("ping", out var pingProp) && pingProp.ValueKind == JsonValueKind.Number &&
+                            pingProp.TryGetInt32(out int ms) && ms >= 0 ? ms : null;
+
+                        double? fps = entry.TryGetProperty("fps", out var fpsProp) && TryReadJsonDouble(fpsProp, out double parsedFps) && parsedFps >= 0
+                            ? parsedFps
+                            : null;
+
+                        seen[id] = new PublicServerBrowserEntry(id, playing, maxPlayers, ping, fps);
+                    }
+                }
+
+                string? nextCursor = root.TryGetProperty("nextPageCursor", out var nextProp) && nextProp.ValueKind == JsonValueKind.String
+                    ? nextProp.GetString()
+                    : null;
+
+                cursor = string.IsNullOrWhiteSpace(nextCursor) ? null : nextCursor;
+                if (cursor == null)
+                {
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug("RoValraService", $"BrowsePublicServersAsync failed for place {placeId}: {ex.Message}");
+        }
+
+        IEnumerable<PublicServerBrowserEntry> ordered = seen.Values;
+        if (effective.SortByPing)
+        {
+            ordered = ordered
+                .OrderBy(s => s.PingMs ?? int.MaxValue)
+                .ThenByDescending(s => s.AvailableSlots)
+                .ThenBy(s => s.Id, StringComparer.OrdinalIgnoreCase);
+        }
+
+        return new ServerBrowserPage(ordered.ToList().AsReadOnly(), cursor, pagesFetched);
+    }
+
+    public async Task<int?> ProbeEndpointRttAsync(
+        string hostOrIp,
+        int port = 443,
+        int timeoutMs = 1000,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(hostOrIp))
+        {
+            return null;
+        }
+
+        string trimmed = hostOrIp.Trim().Trim('[', ']').TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return null;
+        }
+        int effectiveTimeout = Math.Clamp(timeoutMs, 50, 10_000);
+
+        IPAddress? resolvedIp = null;
+        if (IPAddress.TryParse(trimmed, out _))
+        {
+            if (!IsPublicRoutableIp(trimmed, out resolvedIp) || resolvedIp == null)
+            {
+                return null;
+            }
+        }
+        else
+        {
+            if (trimmed.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("local", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("internal", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.EndsWith(".internal", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            try
+            {
+                IPAddress[] addresses = _dnsResolver != null
+                    ? await _dnsResolver(trimmed, ct).ConfigureAwait(false)
+                    : await Dns.GetHostAddressesAsync(trimmed, ct).ConfigureAwait(false);
+                if (addresses.Length == 0 || addresses.Any(a => !IsPublicRoutableIp(a.ToString(), out _)))
+                {
+                    return null;
+                }
+                resolvedIp = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses[0];
+                if (resolvedIp.IsIPv4MappedToIPv6)
+                {
+                    resolvedIp = resolvedIp.MapToIPv4();
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        string targetIp = resolvedIp.ToString();
+
+        if (_pingProbe != null)
+        {
+            int? icmpMs = await _pingProbe.PingAsync(targetIp, effectiveTimeout, ct).ConfigureAwait(false);
+            if (icmpMs.HasValue && icmpMs.Value >= 0)
+            {
+                return icmpMs.Value;
+            }
+        }
+
+        if (port <= 0 || port > 65535)
+        {
+            return null;
+        }
+
+        if (_tcpRttProbe != null)
+        {
+            return await _tcpRttProbe(targetIp, port, effectiveTimeout, ct).ConfigureAwait(false);
+        }
+
+        try
+        {
+            using var tcp = new TcpClient(resolvedIp.AddressFamily);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(effectiveTimeout);
+
+            var sw = Stopwatch.StartNew();
+            await tcp.ConnectAsync(resolvedIp, port, timeoutCts.Token).ConfigureAwait(false);
+            sw.Stop();
+            return Math.Max(0, (int)Math.Round(sw.Elapsed.TotalMilliseconds));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<ServerHopResult?> FindLowestPingServerAsync(
+        long placeId,
+        string? currentJobId = null,
+        int minAvailableSlots = 1,
+        CancellationToken ct = default)
+    {
+        if (placeId <= 0)
+        {
+            return null;
+        }
+
+        int requiredSlots = Math.Max(1, minAvailableSlots);
+        var browserTask = BrowsePublicServersAsync(
+            placeId,
+            new ServerBrowserQuery(
+                LimitPerPage: 100,
+                MaxPages: 2,
+                MinAvailableSlots: requiredSlots,
+                ExcludeFullGames: true,
+                SortByPing: true),
+            ct);
+
+        List<string> orderedRegions = [];
+        try
+        {
+            orderedRegions = await GetOrderedBestRegionsAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+
+        IReadOnlyList<IReadOnlyList<string>> regionServerLists = Array.Empty<IReadOnlyList<string>>();
+        if (orderedRegions.Count > 0)
+        {
+            try
+            {
+                regionServerLists = await QueryOrderedRegionsServerIdsAsync(placeId, orderedRegions, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+            }
+        }
+
+        var browserPage = await browserTask.ConfigureAwait(false);
+        if (browserPage.Servers.Count == 0)
+        {
+            return null;
+        }
+
+        var liveById = browserPage.Servers.ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
+        var regionalCandidates = new List<(PublicServerBrowserEntry Server, string Region, int RegionRank)>();
+        var addedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int regionIdx = 0; regionIdx < regionServerLists.Count; regionIdx++)
+        {
+            string region = orderedRegions[regionIdx];
+            foreach (string serverId in regionServerLists[regionIdx])
+            {
+                if (!string.IsNullOrWhiteSpace(currentJobId) &&
+                    string.Equals(serverId, currentJobId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (liveById.TryGetValue(serverId, out var liveEntry) &&
+                    liveEntry.AvailableSlots >= requiredSlots &&
+                    addedIds.Add(serverId))
+                {
+                    regionalCandidates.Add((liveEntry, region, regionIdx));
+                }
+            }
+        }
+
+        if (regionalCandidates.Count > 0)
+        {
+            var bestRegional = regionalCandidates
+                .OrderBy(c => c.Server.PingMs ?? int.MaxValue)
+                .ThenBy(c => c.RegionRank)
+                .ThenByDescending(c => c.Server.AvailableSlots)
+                .First();
+
+            return new ServerHopResult(
+                bestRegional.Server.Id,
+                bestRegional.Server.Playing,
+                bestRegional.Server.MaxPlayers,
+                bestRegional.Server.PingMs,
+                bestRegional.Region,
+                "RoValra+Roblox");
+        }
+
+        var fallback = browserPage.Servers
+            .Where(s => s.AvailableSlots >= requiredSlots &&
+                        (string.IsNullOrWhiteSpace(currentJobId) ||
+                         !string.Equals(s.Id, currentJobId, StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(s => s.PingMs ?? int.MaxValue)
+            .ThenByDescending(s => s.AvailableSlots)
+            .FirstOrDefault();
+
+        return fallback == null
+            ? null
+            : new ServerHopResult(
+                fallback.Id,
+                fallback.Playing,
+                fallback.MaxPlayers,
+                fallback.PingMs,
+                fallback.RegionCode,
+                "RobloxPublicFallback");
+    }
+
+    private async Task<Dictionary<string, PublicServerInfo>> GetLivePublicServersAsync(long placeId, CancellationToken ct)
+    {
+        var liveServers = new Dictionary<string, PublicServerInfo>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
@@ -641,7 +992,9 @@ public sealed class RoValraService : IRoValraService, IDisposable
                     continue;
                 }
 
-                liveServers[id] = new LivePublicServerInfo(id, playing, maxPlayers);
+                int? ping = entry.TryGetProperty("ping", out var pingProp) && pingProp.ValueKind == JsonValueKind.Number &&
+                    pingProp.TryGetInt32(out int ms) && ms >= 0 ? ms : null;
+                liveServers[id] = new PublicServerInfo(id, playing, maxPlayers, ping);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -798,9 +1151,29 @@ public sealed class RoValraService : IRoValraService, IDisposable
     public async Task<Dictionary<string, int>> GetRegionLatenciesAsync(string endpoint, CancellationToken ct = default)
     {
         var latencies = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        if (!TryValidateExternalHttpsEndpoint(endpoint))
+        if (!TryValidateExternalHttpsEndpoint(endpoint, out string? validatedHost))
         {
             return latencies;
+        }
+
+        if (_dnsResolver != null && !string.IsNullOrWhiteSpace(validatedHost) && !IPAddress.TryParse(validatedHost, out _))
+        {
+            try
+            {
+                IPAddress[] addresses = await _dnsResolver(validatedHost, ct).ConfigureAwait(false);
+                if (addresses.Length == 0 || addresses.Any(a => !IsPublicRoutableIp(a.ToString(), out _)))
+                {
+                    return latencies;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return latencies;
+            }
         }
 
         try
@@ -842,6 +1215,13 @@ public sealed class RoValraService : IRoValraService, IDisposable
             }
 
             using var resp = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (resp.RequestMessage?.RequestUri is { } finalUri &&
+                !TryValidateExternalHttpsEndpoint(finalUri.OriginalString))
+            {
+                _logger.Warn("RoValraService", $"Rejected response redirected to non-public or non-HTTPS URI '{finalUri}'.");
+                return (false, null);
+            }
+
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
                 TimeSpan? retryAfter = resp.Headers.RetryAfter?.Delta;
@@ -901,20 +1281,48 @@ public sealed class RoValraService : IRoValraService, IDisposable
         return (false, null);
     }
 
-    private static bool TryValidateExternalHttpsEndpoint(string? endpoint)
+    private static bool TryValidateExternalHttpsEndpoint(string? endpoint) =>
+        TryValidateExternalHttpsEndpoint(endpoint, out _);
+
+    private static bool TryValidateExternalHttpsEndpoint(string? endpoint, out string? normalizedHost)
     {
+        normalizedHost = null;
         if (string.IsNullOrWhiteSpace(endpoint)) return false;
-        if (!Uri.TryCreate(endpoint.Trim(), UriKind.Absolute, out Uri? uri)) return false;
+        string trimmed = endpoint.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri)) return false;
         if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            uri.Authority.Contains('%', StringComparison.Ordinal) ||
             string.IsNullOrWhiteSpace(uri.Host) ||
             uri.IsLoopback)
         {
             return false;
         }
 
-        string host = uri.Host.Trim('[', ']');
-        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+        // System.Uri strips RFC 6874 IPv6 zone IDs (%25...) from Host and Authority; inspect the raw authority span too.
+        int schemeIdx = trimmed.IndexOf("://", StringComparison.Ordinal);
+        if (schemeIdx != 5)
+        {
+            return false;
+        }
+
+        int authStart = schemeIdx + 3;
+        int authEnd = trimmed.IndexOfAny(['/', '?', '#'], authStart);
+        ReadOnlySpan<char> rawAuthority = authEnd >= 0
+            ? trimmed.AsSpan(authStart, authEnd - authStart)
+            : trimmed.AsSpan(authStart);
+        if (rawAuthority.IndexOf('%') >= 0)
+        {
+            return false;
+        }
+
+        string host = uri.Host.Trim('[', ']').TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(host) ||
+            host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("local", StringComparison.OrdinalIgnoreCase) ||
             host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("internal", StringComparison.OrdinalIgnoreCase) ||
             host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -922,9 +1330,13 @@ public sealed class RoValraService : IRoValraService, IDisposable
 
         if (IPAddress.TryParse(host, out _))
         {
-            return IsPublicRoutableIp(host, out _);
+            if (!IsPublicRoutableIp(host, out _))
+            {
+                return false;
+            }
         }
 
+        normalizedHost = host;
         return true;
     }
 
@@ -932,7 +1344,13 @@ public sealed class RoValraService : IRoValraService, IDisposable
     {
         parsed = null;
         if (string.IsNullOrWhiteSpace(ip)) return false;
+        if (ip.Contains('%', StringComparison.Ordinal)) return false;
         if (!IPAddress.TryParse(ip.Trim(), out parsed)) return false;
+
+        if (parsed.AddressFamily == AddressFamily.InterNetworkV6 && parsed.ScopeId != 0)
+        {
+            return false;
+        }
 
         if (parsed.IsIPv4MappedToIPv6)
         {
@@ -952,7 +1370,8 @@ public sealed class RoValraService : IRoValraService, IDisposable
                 parsed.Equals(IPAddress.IPv6None) ||
                 parsed.IsIPv6LinkLocal ||
                 parsed.IsIPv6SiteLocal ||
-                parsed.IsIPv6Multicast)
+                parsed.IsIPv6Multicast ||
+                parsed.IsIPv6Teredo)
             {
                 return false;
             }
@@ -961,10 +1380,7 @@ public sealed class RoValraService : IRoValraService, IDisposable
             // Unique Local Address fc00::/7
             if ((b[0] & 0xFE) == 0xFC) return false;
 
-            // Documentation prefix 2001:db8::/32
-            if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) return false;
-
-            // Discard-Only 100::/64
+            // Discard-Only 100::/64 (RFC 6666)
             if (b[0] == 0x01 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
                 b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0)
             {
@@ -983,8 +1399,59 @@ public sealed class RoValraService : IRoValraService, IDisposable
             }
             if (isIpv4Compatible96)
             {
-                return IsPublicRoutableIpv4Bytes(b[12], b[13], b[14], b[15]);
+                return false;
             }
+
+            // SIIT ::ffff:0:0:0/96 (RFC 2765)
+            if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+                b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+                b[8] == 0xFF && b[9] == 0xFF && b[10] == 0 && b[11] == 0)
+            {
+                return false;
+            }
+
+            // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052) and Local-Use Prefix 64:ff9b:1::/48 (RFC 8215)
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B)
+            {
+                bool isWellKnownNat64 = b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+                                        b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0;
+                bool isLocalNat64 = b[4] == 0x00 && b[5] == 0x01;
+                if (isWellKnownNat64 || isLocalNat64)
+                {
+                    return false;
+                }
+            }
+
+            // SRv6 5f00::/16 (RFC 9602)
+            if (b[0] == 0x5F && b[1] == 0x00)
+            {
+                return false;
+            }
+
+            // Require IPv6 Global Unicast 2000::/3
+            if ((b[0] & 0xE0) != 0x20)
+            {
+                return false;
+            }
+
+            // Special-use / transitional sub-prefixes inside 2000::/3:
+            // Teredo 2001::/32 (RFC 4380)
+            if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) return false;
+
+            // Benchmarking 2001:2::/48 (RFC 5180)
+            if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00) return false;
+
+            // ORCHID 2001:10::/28 (RFC 4843) & ORCHIDv2 2001:20::/28 (RFC 7343)
+            if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && ((b[3] & 0xF0) == 0x10 || (b[3] & 0xF0) == 0x20)) return false;
+
+            // Documentation 2001:db8::/32 (RFC 3849)
+            if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) return false;
+
+            // 6to4 2002::/16 (RFC 3056 / deprecated RFC 7526)
+            if (b[0] == 0x20 && b[1] == 0x02) return false;
+
+            // Documentation 3fff::/20 (RFC 9637)
+            if (b[0] == 0x3F && b[1] == 0xFF && (b[2] & 0xF0) == 0x00) return false;
 
             return true;
         }

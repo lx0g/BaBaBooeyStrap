@@ -8,10 +8,13 @@ using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Tier2_BoundaryAndCorner;
 
+[Trait("Tier", "Tier2")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F01")]
 public sealed class Core_BoundaryTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -159,6 +162,7 @@ public sealed class Core_BoundaryTests : IClassFixture<MockRobloxEnvironment>
         // Assert
         eventFired.Should().BeTrue();
         manager.Prop.Should().NotBeNull();
+        manager.Prop.SettingsVersion.Should().Be(Settings.CurrentSettingsVersion);
         manager.Prop.BootstrapperTitle.Should().Be("BaBaBooeyStrap");
 
         // Verify corrupted backup file exists
@@ -204,18 +208,39 @@ public sealed class Core_BoundaryTests : IClassFixture<MockRobloxEnvironment>
     [Fact]
     public void F02_Config_ExtremeValues_ClampsLaunchDelayToValidRange()
     {
-        // Arrange
-        var settings = new Settings();
+        // Arrange: Test real SettingsMigration & ProfileTransferService schema/domain boundaries
+        using var sandbox = new TestSandboxPaths();
+        var migrated = new Settings();
+        const string legacyOutOfRangeJson = """
+            {
+              "Theme": "99",
+              "ChannelChangeMode": "99",
+              "ExperienceProfiles": [
+                {
+                  "Id": "p1",
+                  "Name": "Boundary",
+                  "FastFlagOverrides": { "DFIntBig": 9007199254740993 }
+                }
+              ]
+            }
+            """;
 
-        // Act & Assert: Negative delay clamped to 500ms
-        settings.MultiInstanceLaunchDelayMs = -9999;
-        int clampedLow = Math.Max(500, settings.MultiInstanceLaunchDelayMs);
-        clampedLow.Should().Be(500);
+        bool didMigrate = SettingsMigration.MigrateFromJson(legacyOutOfRangeJson, migrated);
+        didMigrate.Should().BeTrue();
+        migrated.SettingsVersion.Should().Be(Settings.CurrentSettingsVersion);
+        migrated.ThemeMode.Should().Be(ThemeMode.System);
 
-        // Extremely large value clamped to 10,000ms
-        settings.MultiInstanceLaunchDelayMs = 2147483647;
-        int clampedHigh = Math.Min(10000, settings.MultiInstanceLaunchDelayMs);
-        clampedHigh.Should().Be(10000);
+        // Act & Assert: ProfileTransferService rejects unsupported SchemaVersion 0 and 99
+        string badSchemaPath = Path.Combine(sandbox.Base, "bad_schema.json");
+        File.WriteAllText(badSchemaPath, """{"SchemaVersion":99,"Settings":{"SettingsVersion":2,"RobloxDomain":"evil.example.com"}}""");
+        Action importBadSchema = () => ProfileTransferService.ImportFromFile(badSchemaPath);
+        importBadSchema.Should().Throw<InvalidDataException>().WithMessage("*schema version*");
+
+        // Valid v2 bundle with untrusted domain sanitizes back to roblox.com
+        string untrustedDomainPath = Path.Combine(sandbox.Base, "untrusted_domain.json");
+        File.WriteAllText(untrustedDomainPath, """{"SchemaVersion":2,"Settings":{"SettingsVersion":2,"RobloxDomain":"evil.example.com"}}""");
+        var bundle = ProfileTransferService.ImportFromFile(untrustedDomainPath);
+        bundle.Settings.RobloxDomain.Should().Be("roblox.com");
     }
 
     [Fact]
@@ -516,13 +541,22 @@ public sealed class Core_BoundaryTests : IClassFixture<MockRobloxEnvironment>
     [Fact]
     public void F05_Interop_WindowsShortcut_CorruptedLnkFile_HandlesMalformedComStream()
     {
-        // Arrange: 10 bytes of junk data in a .lnk file
-        string corruptedLnk = Path.Combine(_env.RootPath, "corrupted_link.lnk");
-        File.WriteAllBytes(corruptedLnk, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });
+        // Arrange: Test real WindowsShortcut boundary validation + creation inside TestSandboxPaths
+        using var sandbox = new TestSandboxPaths();
+        string targetExe = Path.Combine(sandbox.Base, "BaBaBooeyStrap.exe");
+        File.WriteAllBytes(targetExe, [0x4D, 0x5A]);
 
-        // Act & Assert: Verifies file length exists and does not crash CLR
-        File.Exists(corruptedLnk).Should().BeTrue();
-        new FileInfo(corruptedLnk).Length.Should().Be(10);
+        Action whitespaceShortcut = () => WindowsShortcut.CreateShortcut(targetExe, "   ");
+        whitespaceShortcut.Should().Throw<ArgumentException>();
+
+        Action invalidTarget = () => WindowsShortcut.CreateShortcut("   ", Path.Combine(sandbox.Desktop, "bad.lnk"));
+        invalidTarget.Should().Throw<ArgumentException>();
+
+        string validLnk = Path.Combine(sandbox.Desktop, "TestLaunch.lnk");
+        WindowsShortcut.CreateShortcut(targetExe, validLnk, arguments: "-menu", workingDirectory: sandbox.Base, description: "E2E Shortcut");
+
+        File.Exists(validLnk).Should().BeTrue();
+        new FileInfo(validLnk).Length.Should().BeGreaterThan(0);
     }
 
     // =========================================================================
@@ -548,16 +582,17 @@ public sealed class Core_BoundaryTests : IClassFixture<MockRobloxEnvironment>
     [Fact]
     public void F21_CliRouter_UnknownAndGarbageFlags_IgnoresUnknownAndContinues()
     {
-        // Arrange
-        string[] args = new[] { "--bogus-flag", "-garbage123", "", "   " };
+        // Arrange: includes pruned -bloxshade flag which must be ignored
+        string[] args = new[] { "--bogus-flag", "-garbage123", "-bloxshade", "", "   " };
 
         // Act
-        var router = new LaunchSettingsRouter(args);
+        var launchSettings = new LaunchSettings(args);
 
         // Assert
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.None);
-        router.Settings.MenuFlag.Active.Should().BeFalse();
-        router.Settings.WatcherFlag.Active.Should().BeFalse();
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.None);
+        launchSettings.MenuFlag.Active.Should().BeFalse();
+        launchSettings.WatcherFlag.Active.Should().BeFalse();
+        launchSettings.TestModeFlag.Active.Should().BeFalse();
     }
 
     [Fact]
@@ -567,11 +602,11 @@ public sealed class Core_BoundaryTests : IClassFixture<MockRobloxEnvironment>
         string[] args = new[] { "-menu", "-quiet" };
 
         // Act
-        var router = new LaunchSettingsRouter(args);
+        var launchSettings = new LaunchSettings(args);
 
         // Assert: Both flags parsed without deadlock
-        router.Settings.MenuFlag.Active.Should().BeTrue();
-        router.Settings.QuietFlag.Active.Should().BeTrue();
+        launchSettings.MenuFlag.Active.Should().BeTrue();
+        launchSettings.QuietFlag.Active.Should().BeTrue();
     }
 
     [Fact]
@@ -581,22 +616,24 @@ public sealed class Core_BoundaryTests : IClassFixture<MockRobloxEnvironment>
         string massiveArg = "-customPayload=" + new string('X', 8000);
 
         // Act
-        var router = new LaunchSettingsRouter(new[] { massiveArg });
+        var launchSettings = new LaunchSettings(new[] { massiveArg });
 
         // Assert: Does not cause stack overflow
-        router.Settings.Should().NotBeNull();
+        launchSettings.Args.Should().ContainSingle();
     }
 
     [Fact]
     public void F21_CliRouter_MultipleSimultaneousInvocations_RoutesViaNamedPipeOrExits()
     {
-        // Arrange: Two distinct routers instantiated simultaneously
-        var router1 = new LaunchSettingsRouter(new[] { "-menu" });
-        var router2 = new LaunchSettingsRouter(new[] { "-quiet" });
+        // Arrange: Two distinct LaunchSettings instances parsed independently
+        var settings1 = new LaunchSettings(new[] { "-menu" });
+        var settings2 = new LaunchSettings(new[] { "-quiet" });
 
         // Assert
-        router1.Settings.MenuFlag.Active.Should().BeTrue();
-        router2.Settings.QuietFlag.Active.Should().BeTrue();
+        settings1.MenuFlag.Active.Should().BeTrue();
+        settings1.QuietFlag.Active.Should().BeFalse();
+        settings2.QuietFlag.Active.Should().BeTrue();
+        settings2.MenuFlag.Active.Should().BeFalse();
     }
 
     // =========================================================================

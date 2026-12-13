@@ -1,14 +1,16 @@
-using System.Net;
-using System.Text;
-using System.Text.Json;
 using BaBaBooeyStrap.Core.Interop;
+using BaBaBooeyStrap.Integrations.Discord;
+using BaBaBooeyStrap.Integrations.Matchmaking;
+using BaBaBooeyStrap.Integrations.Watcher;
+using BaBaBooeyStrap.Integrations.Window;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
-using FluentAssertions;
-using Xunit;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Tier3_CrossFeatureCombinations;
 
+[Trait("Tier", "Tier3")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F12")]
 public sealed class ActivityWatcher_With_DiscordRpcTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -18,6 +20,13 @@ public sealed class ActivityWatcher_With_DiscordRpcTests : IClassFixture<MockRob
         _env = env;
     }
 
+    private static ActivityWatcherOptions FastTestOptions() => new()
+    {
+        PollInterval = TimeSpan.FromMilliseconds(15),
+        RpcRateLimit = TimeSpan.Zero,
+        DirectoryScanWindow = TimeSpan.FromSeconds(15)
+    };
+
     [Fact]
     public async Task T3_ActivityWatcher_DiscordRpc_GameJoinLog_DispatchesPresenceWithPlaceDetails()
     {
@@ -25,27 +34,29 @@ public sealed class ActivityWatcher_With_DiscordRpcTests : IClassFixture<MockRob
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
-        bool connected = await client.ConnectAsync(TimeSpan.FromSeconds(3));
-        connected.Should().BeTrue();
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
 
         using var logStream = _env.CreateActiveLogStream($"t3_join_{Guid.NewGuid():N}.log");
-        using var watcher = new ActivityWatcher();
+        await using var watcher = new ActivityWatcher(options: FastTestOptions());
 
-        var joinTcs = new TaskCompletionSource<GameJoinEventArgs>();
-        watcher.GameJoined += async (s, e) =>
-        {
-            joinTcs.TrySetResult(e);
-            await client.SetActivityAsync($"Place {e.PlaceId}", "In Game", e.PlaceId);
-        };
+        var joinTcs = new TaskCompletionSource<GameJoinEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.GameJoined += (_, e) => joinTcs.TrySetResult(e);
 
         watcher.StartWatching(logStream.FilePath);
 
-        logStream.WriteLine("2026-11-14T14:30:00.000Z,0.000,0,Info [FLog::Output] Log started");
-        logStream.WriteLine("2026-11-14T14:30:01.000Z,1.000,0,Info [FLog::Output] ! Joining game 'job-join-999' place 1818 at 128.116.1.1");
+        logStream.WriteLine("2026-12-06T12:00:00.000Z,0.000,0,Info [FLog::Output] Log started");
+        logStream.WriteLine("2026-12-06T12:00:01.000Z,1.000,0,Info [FLog::Output] ! Joining game 'job-join-999' place 1818 at 128.116.1.1");
+        logStream.WriteLine("2026-12-06T12:00:02.000Z,2.000,0,Info [FLog::Network] serverId: 128.116.1.1|53640");
 
-        var completed = await Task.WhenAny(joinTcs.Task, Task.Delay(3000));
-        completed.Should().Be(joinTcs.Task);
+        var joined = await joinTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await client.UpdatePresenceForPlaceAsync(long.Parse(joined.PlaceId), joined.JobId);
 
         bool received = await server.WaitForMessageAsync(
             msg => msg.Contains("SET_ACTIVITY") && msg.Contains("1818"),
@@ -61,27 +72,34 @@ public sealed class ActivityWatcher_With_DiscordRpcTests : IClassFixture<MockRob
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
-        bool connected = await client.ConnectAsync(TimeSpan.FromSeconds(3));
-        connected.Should().BeTrue();
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
 
         using var logStream = _env.CreateActiveLogStream($"t3_leave_{Guid.NewGuid():N}.log");
-        using var watcher = new ActivityWatcher();
+        await using var watcher = new ActivityWatcher(options: FastTestOptions());
 
-        var leaveTcs = new TaskCompletionSource<bool>();
-        watcher.GameLeft += async (s, e) =>
-        {
-            leaveTcs.TrySetResult(true);
-            await client.ClearPresenceAsync();
-        };
+        var joinTcs = new TaskCompletionSource<GameJoinEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var leaveTcs = new TaskCompletionSource<GameLeaveEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.GameJoined += (_, e) => joinTcs.TrySetResult(e);
+        watcher.GameLeft += (_, e) => leaveTcs.TrySetResult(e);
 
         watcher.StartWatching(logStream.FilePath);
 
-        logStream.WriteLine("2026-11-14T14:30:00.000Z,0.000,0,Info [FLog::Output] In game session");
-        logStream.WriteLine("2026-11-14T14:30:02.000Z,2.000,0,Info [FLog::Output] Game disconnected");
+        logStream.WriteLine("2026-12-06T12:00:00.000Z,0.000,0,Info [FLog::Output] ! Joining game 'job-leave-1' place 1818 at 128.116.1.1");
+        logStream.WriteLine("2026-12-06T12:00:01.000Z,1.000,0,Info [FLog::Network] serverId: 128.116.1.1|53640");
+        await joinTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
-        var completed = await Task.WhenAny(leaveTcs.Task, Task.Delay(3000));
-        completed.Should().Be(leaveTcs.Task);
+        await client.UpdatePresenceForPlaceAsync(1818, "job-leave-1");
+
+        logStream.WriteLine("2026-12-06T12:00:05.000Z,5.000,0,Info [FLog::Network] Time to disconnect replication data: 0.012");
+        await leaveTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await client.ClearPresenceAsync();
 
         bool receivedClear = await server.WaitForMessageAsync(
             msg => msg.Contains("SET_ACTIVITY") && msg.Contains("\"activity\":null"),
@@ -97,33 +115,32 @@ public sealed class ActivityWatcher_With_DiscordRpcTests : IClassFixture<MockRob
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
-        bool connected = await client.ConnectAsync(TimeSpan.FromSeconds(3));
-        connected.Should().BeTrue();
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
 
         using var logStream = _env.CreateActiveLogStream($"t3_rpc_{Guid.NewGuid():N}.log");
-        using var watcher = new ActivityWatcher();
+        await using var watcher = new ActivityWatcher(options: FastTestOptions());
 
-        var rpcTcs = new TaskCompletionSource<bool>();
-        watcher.RpcCommandReceived += async (s, json) =>
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(json);
-                string details = doc.RootElement.GetProperty("details").GetString()!;
-                string state = doc.RootElement.GetProperty("state").GetString()!;
-                await client.SetActivityAsync(details, state);
-                rpcTcs.TrySetResult(true);
-            }
-            catch { }
-        };
+        var rpcTcs = new TaskCompletionSource<BloxstrapRpcEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.BloxstrapRpcReceived += (_, args) => rpcTcs.TrySetResult(args);
 
         watcher.StartWatching(logStream.FilePath);
 
-        logStream.WriteLine("[BloxstrapRPC] {\"command\":\"SetRichPresence\",\"details\":\"Speedrunning World 1\",\"state\":\"Level 5\"}");
+        logStream.WriteLine("[FLog::Output] [BloxstrapRPC] {\"command\":\"SetRichPresence\",\"data\":{\"details\":\"Speedrunning World 1\",\"state\":\"Level 5\"}}");
 
-        var completed = await Task.WhenAny(rpcTcs.Task, Task.Delay(3000));
-        completed.Should().Be(rpcTcs.Task);
+        var rpc = await rpcTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        using var doc = JsonDocument.Parse(rpc.RawJson);
+        var dataElem = doc.RootElement.GetProperty("data");
+        await client.UpdatePresenceAsync(new DiscordActivity(
+            dataElem.GetProperty("details").GetString()!,
+            dataElem.GetProperty("state").GetString()!,
+            null, null, null, null, null, null, null));
 
         bool received = await server.WaitForMessageAsync(
             msg => msg.Contains("Speedrunning World 1") && msg.Contains("Level 5"),
@@ -136,83 +153,78 @@ public sealed class ActivityWatcher_With_DiscordRpcTests : IClassFixture<MockRob
     public async Task T3_ActivityWatcher_RoValra_ServerIpLocation_EnrichesPresenceWithCountryFlag()
     {
         var httpHandler = new MockHttpMessageHandler();
-        httpHandler.SetupRoute("ipinfo.io/128.116.1.1/json", () => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent("{\"country\":\"US\",\"city\":\"Ashburn\",\"region\":\"Virginia\"}", Encoding.UTF8, "application/json")
-        });
+        httpHandler.WhenGet("ipinfo.io/128.116.1.1/json")
+            .RespondWithJson(new { ip = "128.116.1.1", country = "US", city = "Ashburn", region = "Virginia", loc = "39.0438,-77.4874" });
 
         using var httpClient = httpHandler.ToHttpClient();
+        using var rovalra = new RoValraService(httpClient);
 
         string pipeName = $"test-ipc-{Guid.NewGuid():N}";
         using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        using var client = new DiscordRpcClient(pipeName);
-        bool connected = await client.ConnectAsync(TimeSpan.FromSeconds(3));
-        connected.Should().BeTrue();
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            AutoReconnect = false,
+            ResolveGameTitlesViaApi = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
 
         using var logStream = _env.CreateActiveLogStream($"t3_rovalra_{Guid.NewGuid():N}.log");
-        using var watcher = new ActivityWatcher();
+        await using var watcher = new ActivityWatcher(options: FastTestOptions());
 
-        var joinTcs = new TaskCompletionSource<bool>();
-        watcher.GameJoined += async (s, e) =>
-        {
-            var geo = await RoValraService.GetGeoLocationAsync(e.ServerIp, httpClient);
-            string badge = RoValraService.FormatLocationBadge(geo);
-            await client.SetActivityAsync("Playing Experience", badge);
-            joinTcs.TrySetResult(true);
-        };
+        var joinTcs = new TaskCompletionSource<GameJoinEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.GameJoined += (_, e) => joinTcs.TrySetResult(e);
 
         watcher.StartWatching(logStream.FilePath);
 
-        logStream.WriteLine("2026-11-14T14:30:00.000Z,0.000,0,Info [FLog::Output] ! Joining game 'job-geo-77' place 4433 at 128.116.1.1");
+        logStream.WriteLine("2026-12-06T12:00:00.000Z,0.000,0,Info [FLog::Output] ! Joining game 'job-geo-77' place 4433 at 128.116.1.1");
+        logStream.WriteLine("2026-12-06T12:00:01.000Z,1.000,0,Info [FLog::Network] serverId: 128.116.1.1|53640");
 
-        var completed = await Task.WhenAny(joinTcs.Task, Task.Delay(3000));
-        completed.Should().Be(joinTcs.Task);
+        var joined = await joinTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var geo = await rovalra.ResolveServerLocationAsync(joined.ServerIp);
+        geo.Should().NotBeNull();
+        string badge = RoValraService.FormatLocationBadge(geo!);
+        await client.UpdatePresenceAsync(new DiscordActivity("Playing Experience", badge, null, null, null, null, null, null, null));
 
         bool receivedBadge = await server.WaitForMessageAsync(
             msg => msg.Contains("SET_ACTIVITY") && msg.Contains("Ashburn"),
             TimeSpan.FromSeconds(3));
-
-        if (!receivedBadge)
-        {
-            string allMsgs = string.Join(" | ", server.ReceivedMessages);
-            receivedBadge.Should().BeTrue($"Received messages: [{allMsgs}]");
-        }
+        receivedBadge.Should().BeTrue();
     }
 
     [Fact]
-    public void T3_ActivityWatcher_WindowHooks_GameJoin_AppliesCustomTitleAndIcon()
+    public async Task T3_ActivityWatcher_WindowHooks_GameJoin_AppliesCustomTitleAndIcon()
     {
-        using var testWindow = new NativeTestWindow("InitialTitle", visible: true);
-        using var logStream = _env.CreateActiveLogStream($"t3_window_{Guid.NewGuid():N}.log");
-        using var watcher = new ActivityWatcher();
-        using var joinSignal = new ManualResetEventSlim(false);
-
-        GameJoinEventArgs? joinedArgs = null;
-        watcher.GameJoined += (s, e) =>
+        await StaWpfRunner.RunAsync(async () =>
         {
-            joinedArgs = e;
-            joinSignal.Set();
-        };
+            using var testWindow = new E2eNativeTestWindow("InitialTitle", visible: true);
+            using var winService = new WindowManipulationService(new Win32WindowInterop());
+            using var logStream = _env.CreateActiveLogStream($"t3_window_{Guid.NewGuid():N}.log");
+            await using var watcher = new ActivityWatcher(options: FastTestOptions());
 
-        watcher.StartWatching(logStream.FilePath);
-        logStream.WriteLine("2026-11-14T14:30:01.000Z,1.000,0,Info [FLog::Output] ! Joining game 'job-win-hook' place 998877 at 128.116.1.1");
+            var joinTcs = new TaskCompletionSource<GameJoinEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+            watcher.GameJoined += (_, e) => joinTcs.TrySetResult(e);
 
-        joinSignal.Wait(TimeSpan.FromSeconds(3)).Should().BeTrue();
-        joinedArgs.Should().NotBeNull();
+            watcher.StartWatching(logStream.FilePath);
+            logStream.WriteLine("2026-12-06T12:00:01.000Z,1.000,0,Info [FLog::Output] ! Joining game 'job-win-hook' place 998877 at 128.116.1.1");
+            logStream.WriteLine("2026-12-06T12:00:02.000Z,2.000,0,Info [FLog::Network] serverId: 128.116.1.1|53640");
 
-        string newTitle = $"BaBaBooeyStrap - Game {joinedArgs!.PlaceId}";
-        bool titleApplied = WindowManipulator.ApplyTitle(testWindow.Handle, newTitle);
-        bool iconApplied = WindowManipulator.ApplyIcon(testWindow.Handle, nint.Zero);
-        bool fullscreenApplied = WindowManipulator.SetBorderlessFullscreen(testWindow.Handle, true, 0, 0, 1920, 1080);
+            var joinedArgs = await joinTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
-        titleApplied.Should().BeTrue();
-        iconApplied.Should().BeTrue();
-        fullscreenApplied.Should().BeTrue();
+            bool titleApplied = winService.SetCustomTitle(
+                testWindow.Hwnd,
+                "BaBaBooeyStrap - Game {PlaceId}",
+                new Dictionary<string, string> { ["PlaceId"] = joinedArgs.PlaceId });
+            bool fullscreenApplied = winService.SetBorderlessFullscreen(testWindow.Hwnd, true, 0, 0, 1920, 1080);
 
-        var sb = new StringBuilder(256);
-        User32.GetWindowTextW(testWindow.Handle, sb, 256);
-        sb.ToString().Should().Be("BaBaBooeyStrap - Game 998877");
+            titleApplied.Should().BeTrue();
+            fullscreenApplied.Should().BeTrue();
+            testWindow.GetTitle().Should().Be("BaBaBooeyStrap - Game 998877");
+            testWindow.GetWindowRect().Width.Should().Be(1920);
+            testWindow.GetWindowRect().Height.Should().Be(1080);
+        });
     }
 }

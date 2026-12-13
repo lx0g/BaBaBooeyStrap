@@ -1,0 +1,420 @@
+using System.Text.Json;
+using BaBaBooeyStrap.App.Bridge;
+using BaBaBooeyStrap.App.Services;
+using BaBaBooeyStrap.App.ViewModels;
+using BaBaBooeyStrap.App.Views;
+using BaBaBooeyStrap.Bootstrapper.FastFlags;
+using BaBaBooeyStrap.Bootstrapper.Mods.Presets;
+using BaBaBooeyStrap.Core.Models;
+using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Roblox;
+using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.Integrations.Companion;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
+using FluentAssertions;
+
+namespace BaBaBooeyStrap.Tests.App;
+
+[Collection("LocalizationSingleton")]
+public sealed class UiBridgeDispatcherTests : IDisposable
+{
+    public void Dispose()
+    {
+        LocalizationService.Instance.ApplyLanguage(AppLanguage.English);
+    }
+
+    private static (MainWindowViewModel Vm, SettingsStore SettingsStore, JsonManager<State> StateMgr, UiBridgeDispatcher Bridge)
+        CreateBridgeHarness(TestSandboxPaths sandbox, Func<bool>? needsOnboarding = null, Action? onUiReady = null, Action<string, string, int?, long?, string?>? onCompleteOnboarding = null)
+    {
+        var settingsStore = new SettingsStore(sandbox.SettingsFile);
+        settingsStore.Load();
+        var stateMgr = new JsonManager<State>(sandbox.StateFile);
+        var timers = new SessionTimerService(notesDirectory: Path.Combine(sandbox.Base, "PlaceNotes"));
+        var vm = new MainWindowViewModel(
+            settingsStore.Prop,
+            paths: sandbox,
+            stateManager: stateMgr,
+            settingsManager: settingsStore,
+            sessionTimerService: timers,
+            loadSynchronously: false);
+
+        var bridge = new UiBridgeDispatcher(
+            vm,
+            settingsStore,
+            stateMgr,
+            sandbox,
+            needsOnboardingProvider: needsOnboarding,
+            onUiReady: onUiReady,
+            onCompleteOnboarding: onCompleteOnboarding);
+
+        return (vm, settingsStore, stateMgr, bridge);
+    }
+
+    private static async Task<JsonElement> InvokeAsync(UiBridgeDispatcher bridge, string method, object? parameters = null)
+    {
+        string requestJson = JsonSerializer.Serialize(new
+        {
+            id = Guid.NewGuid().ToString("N")[..8],
+            method,
+            @params = parameters
+        });
+        string raw = await bridge.HandleMessageAsync(requestJson);
+        using var doc = JsonDocument.Parse(raw);
+        doc.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue(
+            $"RPC '{method}' failed with error: {(doc.RootElement.TryGetProperty("error", out var err) ? err.ToString() : "<none>")}");
+        return doc.RootElement.GetProperty("result").Clone();
+    }
+
+    [Fact]
+    public async Task AppBootstrap_And_UiReady_ReturnFullCatalogsAndSignalReady()
+    {
+        using var sandbox = new TestSandboxPaths();
+        bool readyFired = false;
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox, needsOnboarding: () => true, onUiReady: () => readyFired = true);
+        using var _1 = vm;
+        using var _2 = bridge;
+
+        var bootstrap = await InvokeAsync(bridge, "app.getBootstrap");
+        bootstrap.GetProperty("needsOnboarding").GetBoolean().Should().BeTrue();
+        bootstrap.GetProperty("appVersion").GetString().Should().NotBeNullOrWhiteSpace();
+        bootstrap.GetProperty("state").GetProperty("appearance").GetProperty("uiStyle").GetString().Should().Be("ObsidianFlow");
+
+        var enKeys = bootstrap.GetProperty("enStrings").EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+        var zhKeys = bootstrap.GetProperty("zhStrings").EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+        enKeys.Should().Contain("Str_Ui_Skin_ObsidianFlow");
+        zhKeys.Should().BeEquivalentTo(enKeys);
+
+        var readyResult = await InvokeAsync(bridge, "ui:ready");
+        readyResult.GetBoolean().Should().BeTrue();
+        readyFired.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SettingsPatch_And_Undo_RoundTripSkinsMotionAndReducedMotionSync()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var (vm, settingsStore, _, bridge) = CreateBridgeHarness(sandbox);
+        using var _1 = vm;
+        using var _2 = bridge;
+
+        var patchSkin = await InvokeAsync(bridge, "settings.patch", new
+        {
+            uiStyle = "LiquidSpatial",
+            animationIntensity = "Reduced",
+            themePalette = "SakuraInk",
+            themeMode = "Dark",
+            language = "TraditionalChinese",
+            useAcrylicBackground = true,
+            acrylicBackgroundOpacity = 148,
+            floatingSwitcherBarEnabled = false
+        });
+
+        string undoId = patchSkin.GetProperty("undoId").GetString()!;
+        undoId.Should().NotBeNullOrWhiteSpace();
+        settingsStore.Prop.UiStyle.Should().Be(UiStyle.LiquidSpatial);
+        settingsStore.Prop.AnimationIntensity.Should().Be(AnimationIntensity.Reduced);
+        settingsStore.Prop.ReducedMotion.Should().BeTrue("Reduced intensity must sync ReducedMotion = true");
+        settingsStore.Prop.ThemePalette.Should().Be(ThemePalette.SakuraInk);
+        settingsStore.Prop.UseAcrylicBackground.Should().BeTrue();
+        settingsStore.Prop.AcrylicBackgroundOpacity.Should().Be(148);
+        settingsStore.Prop.FloatingSwitcherBarEnabled.Should().BeFalse();
+
+        // Patching reducedMotion=false must restore non-reduced showcase/kinetic motion
+        await InvokeAsync(bridge, "settings.patch", new { reducedMotion = false });
+        settingsStore.Prop.ReducedMotion.Should().BeFalse();
+        settingsStore.Prop.AnimationIntensity.Should().Be(AnimationIntensity.Showcase);
+
+        // Undo the first multi-field patch restores original ObsidianFlow / Indigo / defaults
+        var undoResult = await InvokeAsync(bridge, "settings.undo", new { undoId });
+        undoResult.GetProperty("undone").GetBoolean().Should().BeTrue();
+        settingsStore.Prop.UiStyle.Should().Be(UiStyle.ObsidianFlow);
+        settingsStore.Prop.ThemePalette.Should().Be(ThemePalette.ObsidianIndigo);
+        settingsStore.Prop.FloatingSwitcherBarEnabled.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task StudioRpc_FastFlagsDiffApplyBatchSnapshotsProfilesAndSounds_WorkEndToEnd()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var (vm, settingsStore, _, bridge) = CreateBridgeHarness(sandbox);
+        using var _1 = vm;
+        using var _2 = bridge;
+
+        var diffRes = await InvokeAsync(bridge, "studio.fastflags.previewDiff", new
+        {
+            flags = new Dictionary<string, object>
+            {
+                ["FFlagDebugDisplayFPS"] = true,
+                ["DFIntTaskSchedulerTargetFps"] = 144
+            }
+        });
+        diffRes.GetProperty("diffs").GetArrayLength().Should().BeGreaterThanOrEqualTo(2);
+
+        var applyRes = await InvokeAsync(bridge, "studio.fastflags.applyBatch", new
+        {
+            createSnapshot = true,
+            snapshotLabel = "RPC Test Snap",
+            useFastFlagManager = true,
+            flags = new Dictionary<string, object>
+            {
+                ["FFlagDebugDisplayFPS"] = true,
+                ["DFIntTaskSchedulerTargetFps"] = 144
+            }
+        });
+        applyRes.GetProperty("applied").GetBoolean().Should().BeTrue();
+        applyRes.GetProperty("payload").GetProperty("snapshots").GetArrayLength().Should().BeGreaterThanOrEqualTo(1);
+        vm.FastFlags.FastFlagManager.Flags["DFIntTaskSchedulerTargetFps"].Should().Be(144L);
+
+        await InvokeAsync(bridge, "studio.profiles.save", new
+        {
+            id = "rpc-prof-1",
+            name = "Competitive",
+            placeId = 1818L,
+            framerateCap = 240,
+            companionHudEnabled = true
+        });
+        settingsStore.Prop.ExperienceProfiles.Should().ContainSingle(p => p.Id == "rpc-prof-1" && p.Name == "Competitive");
+
+        await InvokeAsync(bridge, "settings.patch", new { selectedSoundPack = "OldJump" });
+        settingsStore.Prop.SelectedSoundPack.Should().Be(SoundPackPreset.OldJump);
+
+        await InvokeAsync(bridge, "studio.profiles.delete", new { profileId = "rpc-prof-1" });
+        settingsStore.Prop.ExperienceProfiles.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task CompanionTimersAndNotesRpc_ManageLifecycleCleanly()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox);
+        using var _1 = vm;
+        using var _2 = bridge;
+
+        var afterSw = await InvokeAsync(bridge, "companion.timers.startStopwatch", new { label = "Grind" });
+        var timers = afterSw.GetProperty("companion").GetProperty("timers");
+        timers.GetArrayLength().Should().Be(1);
+        string timerId = timers[0].GetProperty("id").GetString()!;
+
+        var afterPause = await InvokeAsync(bridge, "companion.timers.togglePause", new { timerId });
+        afterPause.GetProperty("companion").GetProperty("timers")[0].GetProperty("isPaused").GetBoolean().Should().BeTrue();
+
+        await InvokeAsync(bridge, "companion.timers.startCountdown", new { label = "Boss", seconds = 120 });
+        vm.Companion.Timers.Should().HaveCount(2);
+
+        await InvokeAsync(bridge, "companion.timers.remove", new { timerId });
+        vm.Companion.Timers.Should().HaveCount(1);
+
+        await InvokeAsync(bridge, "companion.notes.save", new { placeId = 1818L, note = "Focus mid" });
+        var noteRes = await InvokeAsync(bridge, "companion.notes.get", new { placeId = 1818L });
+        noteRes.GetProperty("note").GetString().Should().Be("Focus mid");
+    }
+
+    [Fact]
+    public async Task OnboardingComplete_And_ExternalUrlValidation_EnforceContract()
+    {
+        using var sandbox = new TestSandboxPaths();
+        string? capturedSkin = null;
+        var (vm, settingsStore, stateMgr, bridge) = CreateBridgeHarness(
+            sandbox,
+            onCompleteOnboarding: (_, skin, _, _, _) => capturedSkin = skin);
+        using var _1 = vm;
+        using var _2 = bridge;
+
+        var complete = await InvokeAsync(bridge, "onboarding.complete", new
+        {
+            language = "English",
+            uiStyle = "AtelierEditorial",
+            themePalette = "DaylightPaper",
+            createDesktopShortcut = false,
+            registerProtocols = false,
+            multiInstanceEnabled = true,
+            runOnStartup = false
+        });
+        complete.GetProperty("completed").GetBoolean().Should().BeTrue();
+        capturedSkin.Should().Be("AtelierEditorial");
+        settingsStore.Prop.UiStyle.Should().Be(UiStyle.AtelierEditorial);
+        settingsStore.Prop.ThemePalette.Should().Be(ThemePalette.DaylightPaper);
+
+        // Non-HTTPS URLs must be rejected safely without launching any shell process
+        (await InvokeAsync(bridge, "system.openExternalUrl", new { url = "http://example.com" })).GetBoolean().Should().BeFalse();
+        (await InvokeAsync(bridge, "system.openExternalUrl", new { url = "file:///C:/Windows/win.ini" })).GetBoolean().Should().BeFalse();
+        (await InvokeAsync(bridge, "system.openExternalUrl", new { url = "javascript:alert(1)" })).GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public void MonochromePalette_ProducesNeutralGrayscaleTokens_WithReadableContrast()
+    {
+        foreach (var skin in Enum.GetValues<UiStyle>())
+        {
+            foreach (bool isLight in new[] { false, true })
+            {
+                var t = UiSkinVisualTokens.Resolve(skin, ThemePalette.Monochrome, isLight);
+                (t.AccentColor.R == t.AccentColor.G && t.AccentColor.G == t.AccentColor.B).Should().BeTrue();
+                (t.AccentSecondaryColor.R == t.AccentSecondaryColor.G && t.AccentSecondaryColor.G == t.AccentSecondaryColor.B).Should().BeTrue();
+                (t.CanvasColor.R == t.CanvasColor.G && t.CanvasColor.G == t.CanvasColor.B).Should().BeTrue();
+                (t.SurfaceColor.R == t.SurfaceColor.G && t.SurfaceColor.G == t.SurfaceColor.B).Should().BeTrue();
+                t.AccentColor.Should().NotBe(t.InkColor);
+
+                double lum = (0.2126 * t.TextPrimaryColor.R + 0.7152 * t.TextPrimaryColor.G + 0.0722 * t.TextPrimaryColor.B) / 255.0;
+                if (isLight)
+                    lum.Should().BeLessThan(0.3);
+                else
+                    lum.Should().BeGreaterThan(0.6);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SettingsPatch_DoesNotClobberCustomFastFlags_And_ValidatesEnumPatches()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var (vm, settingsStore, _, bridge) = CreateBridgeHarness(sandbox);
+        using var _1 = vm;
+        using var _2 = bridge;
+
+        vm.FastFlags.FastFlagManager.SetFlag("FFlagCustomRegressionKeep", true);
+        vm.FastFlags.FastFlagManager.Save();
+
+        await InvokeAsync(bridge, "settings.patch", new
+        {
+            themePalette = "Monochrome",
+            defaultWindowTilingMode = "MainAndSide"
+        });
+        await InvokeAsync(bridge, "studio.mods.setCursor", new { preset = "Classic2006" });
+
+        settingsStore.Prop.ThemePalette.Should().Be(ThemePalette.Monochrome);
+        settingsStore.Prop.DefaultWindowTilingMode.Should().Be(WindowTilingMode.MainAndSide);
+        vm.Mods.SelectedCursorPreset.Should().Be(CursorPreset.Classic2006);
+        vm.FastFlags.FastFlagManager.Flags.Should().ContainKey("FFlagCustomRegressionKeep");
+        File.ReadAllText(vm.FastFlags.FastFlagManager.FilePath).Should().Contain("FFlagCustomRegressionKeep");
+
+        await InvokeAsync(bridge, "studio.profiles.save", new
+        {
+            id = "note-prof-1",
+            name = "Grind",
+            placeId = 1818L,
+            notes = "Keep hop enabled"
+        });
+        settingsStore.Prop.ExperienceProfiles.Should().ContainSingle(p => p.Id == "note-prof-1" && p.Notes == "Keep hop enabled");
+
+        var catalogFlags = FastFlagPresetCatalog.All.Select(p => p.FlagName).ToList();
+        catalogFlags.Should().OnlyHaveUniqueItems();
+    }
+
+    [Fact]
+    public async Task LaunchRpc_And_ProtocolFallback_EnforceTargetAndResetFollowMode()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox);
+        using var _1 = vm;
+        using var _2 = bridge;
+
+        string? capturedUri = null;
+        LaunchTarget? capturedTarget = null;
+        vm.AccountManagement.Launch.ProtocolUriLauncher = (uri, target) =>
+        {
+            capturedUri = uri;
+            capturedTarget = target;
+            return new LaunchResult(true, uri, target, DateTimeOffset.UtcNow, 12345, null);
+        };
+
+        vm.AccountManagement.IsFollowUserTargetMode = true;
+
+        var launchTargetRes = await InvokeAsync(bridge, "launch.target", new
+        {
+            targetInput = "1818",
+            jobId = "",
+            followUserMode = false
+        });
+        launchTargetRes.GetProperty("launched").GetBoolean().Should().BeTrue();
+        vm.AccountManagement.IsFollowUserTargetMode.Should().BeFalse();
+        capturedUri.Should().Be("roblox://experiences/start?placeId=1818");
+        capturedTarget!.Kind.Should().Be(LaunchTargetKind.Standard);
+
+        vm.AccountManagement.LaunchTargetInput = string.Empty;
+
+        var missingAccRes = await InvokeAsync(bridge, "launch.account", new { accountId = "missing" });
+        missingAccRes.GetProperty("launched").GetInt32().Should().Be(0);
+        missingAccRes.GetProperty("needsTarget").GetBoolean().Should().BeTrue();
+        missingAccRes.GetProperty("error").GetString().Should().NotBeNullOrWhiteSpace();
+
+        var missingBatchRes = await InvokeAsync(bridge, "launch.selectedAccounts");
+        missingBatchRes.GetProperty("launched").GetInt32().Should().Be(0);
+        missingBatchRes.GetProperty("needsTarget").GetBoolean().Should().BeTrue();
+        missingBatchRes.GetProperty("error").GetString().Should().NotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public void MainWindow_OnBridgeEventRaised_FromBackgroundThread_DoesNotThrowCrossThreadException()
+    {
+        using var sandbox = new TestSandboxPaths();
+        Exception? backgroundError = null;
+
+        StaWpfRunner.Run(() =>
+        {
+            var settingsStore = new SettingsStore(sandbox.SettingsFile);
+            settingsStore.Load();
+            var stateMgr = new JsonManager<State>(sandbox.StateFile);
+            var vm = new MainWindowViewModel(
+                settingsStore.Prop,
+                paths: sandbox,
+                stateManager: stateMgr,
+                settingsManager: settingsStore,
+                loadSynchronously: false);
+
+            var window = new MainWindow(
+                vm,
+                settingsStore,
+                stateMgr,
+                paths: sandbox,
+                skipWebViewInit: true)
+            {
+                Width = 960,
+                Height = 640,
+                Left = -8000,
+                Top = -8000,
+                ShowActivated = false,
+                ShowInTaskbar = false
+            };
+
+            try
+            {
+                window.Show();
+                StaWpfRunner.PumpDispatcher();
+                window.SetWebViewReadyForTest(true);
+
+                using var done = new ManualResetEventSlim(false);
+                var bgThread = new Thread(() =>
+                {
+                    try
+                    {
+                        vm.StatusMessage = "Background launch status update";
+                        window.Bridge.EmitEvent("hud:snapshot", new { gameName = "CrossThreadTest" });
+                    }
+                    catch (Exception ex)
+                    {
+                        backgroundError = ex;
+                    }
+                    finally
+                    {
+                        done.Set();
+                    }
+                })
+                {
+                    IsBackground = true
+                };
+                bgThread.Start();
+                done.Wait(TimeSpan.FromSeconds(5)).Should().BeTrue();
+
+                StaWpfRunner.PumpDispatcher();
+            }
+            finally
+            {
+                window.ForceClose();
+                StaWpfRunner.PumpDispatcher();
+            }
+        });
+
+        backgroundError.Should().BeNull();
+    }
+}

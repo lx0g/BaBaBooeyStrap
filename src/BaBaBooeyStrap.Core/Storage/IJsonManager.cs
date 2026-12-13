@@ -24,4 +24,24 @@ public interface IJsonManager<T> where T : class, new()
     void Save();
     bool HasFileOnDiskChanged();
     event EventHandler<JsonLoadErrorEventArgs>? OnLoadError;
+
+    Task LoadAsync(bool alertFailure = true, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        Load(alertFailure);
+        return Task.CompletedTask;
+    }
+
+    Task SaveAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        Save();
+        return Task.CompletedTask;
+    }
+
+    Task<bool> HasFileOnDiskChangedAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(HasFileOnDiskChanged());
+    }
 }

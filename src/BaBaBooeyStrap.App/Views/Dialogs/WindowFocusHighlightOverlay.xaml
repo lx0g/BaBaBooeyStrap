@@ -12,17 +12,19 @@
         ResizeMode="NoResize">
     <Grid>
         <!-- Outer Glow Frame -->
-        <Border CornerRadius="6"
+        <Border x:Name="OuterGlowBorder"
+                CornerRadius="6"
                 BorderThickness="4"
                 BorderBrush="#FF38BDF8"
                 Background="#0838BDF8">
             <Border.Effect>
-                <DropShadowEffect Color="#38BDF8" BlurRadius="16" ShadowDepth="0" Opacity="0.95"/>
+                <DropShadowEffect x:Name="OuterGlowEffect" Color="#38BDF8" BlurRadius="16" ShadowDepth="0" Opacity="0.95"/>
             </Border.Effect>
         </Border>
 
         <!-- Top-Center Account Badge -->
-        <Border HorizontalAlignment="Center"
+        <Border x:Name="BadgeBorder"
+                HorizontalAlignment="Center"
                 VerticalAlignment="Top"
                 Margin="0,18,0,0"
                 Padding="16,8"
@@ -34,7 +36,8 @@
                 <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="3" Opacity="0.6"/>
             </Border.Effect>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Border CornerRadius="8"
+                <Border x:Name="SlotBadge"
+                        CornerRadius="8"
                         Padding="8,2"
                         Margin="0,0,10,0"
                         Background="#FF2563EB"

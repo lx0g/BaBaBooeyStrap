@@ -10,7 +10,7 @@ using System.Text.Json;
 
 namespace BaBaBooeyStrap.App.Services;
 
-public sealed class SingleInstanceIpc : IDisposable
+public sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
 {
     public const string DefaultMutexName = @"Local\BaBaBooeyStrap_AppInstanceMutex";
     public const string DefaultPipeName = "BaBaBooeyStrap_AppPipe";
@@ -344,10 +344,53 @@ public sealed class SingleInstanceIpc : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-        try { _serverCts?.Cancel(); } catch { }
-        try { _serverTask?.Wait(250); } catch { }
-        try { _serverCts?.Dispose(); } catch { }
+        var cts = Interlocked.Exchange(ref _serverCts, null);
+        var serverTask = _serverTask;
+        try { cts?.Cancel(); } catch { }
+        if (cts != null)
+        {
+            if (serverTask == null || serverTask.IsCompleted)
+            {
+                try { cts.Dispose(); } catch { }
+            }
+            else
+            {
+                _ = serverTask.ContinueWith(
+                    static (_, state) =>
+                    {
+                        try { ((CancellationTokenSource)state!).Dispose(); } catch { }
+                    },
+                    cts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
 
+        ReleaseAndDisposeMutex();
+        GC.SuppressFinalize(this);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+        var cts = Interlocked.Exchange(ref _serverCts, null);
+        var serverTask = _serverTask;
+        try { cts?.Cancel(); } catch { }
+
+        if (serverTask != null)
+        {
+            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+        }
+
+        try { cts?.Dispose(); } catch { }
+        ReleaseAndDisposeMutex();
+        GC.SuppressFinalize(this);
+    }
+
+    private void ReleaseAndDisposeMutex()
+    {
         if (_mutex != null)
         {
             if (_ownsMutex)
@@ -358,7 +401,5 @@ public sealed class SingleInstanceIpc : IDisposable
             _mutex = null;
             _ownsMutex = false;
         }
-
-        GC.SuppressFinalize(this);
     }
 }

@@ -24,7 +24,7 @@ public sealed class NotifyIconWrapper : IDisposable
 {
     private const int MaxTrayTooltipLength = 63;
 
-    private readonly bool _headlessMode;
+    private bool _headlessMode;
     private readonly Action? _onOpenSettings;
     private readonly Action? _onLaunchRoblox;
     private readonly Func<MultiInstanceStatus>? _getMultiInstanceStatus;
@@ -167,6 +167,46 @@ public sealed class NotifyIconWrapper : IDisposable
     {
         IsWindowVisible = false;
         IsTrayActive = true;
+    }
+
+    public void SetTrayIconVisible(bool visible)
+    {
+        if (_disposed) return;
+
+        void Apply()
+        {
+            if (_disposed) return;
+            _headlessMode = !visible;
+            if (!visible)
+            {
+                DisposeWinFormsObjects();
+                return;
+            }
+
+            if (_notifyIcon == null)
+            {
+                CreateOrRecreateWinFormsIcon(_iconKind, _customIconPath);
+                EnsureTaskbarCreatedHook();
+                EnsureMessageOnlyHwndSource();
+                RefreshServerLocationStatus();
+                RefreshRunningInstancesMenu();
+                TriggerAsyncQuickLaunchCacheRefresh();
+            }
+            else
+            {
+                try { _notifyIcon.Visible = true; } catch { }
+            }
+        }
+
+        var dispatcher = _uiDispatcher ?? Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+        {
+            try { dispatcher.BeginInvoke(new Action(Apply)); } catch { }
+        }
+        else
+        {
+            Apply();
+        }
     }
 
     public void RestoreWindow()

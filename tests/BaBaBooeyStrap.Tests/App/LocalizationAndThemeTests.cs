@@ -6,8 +6,10 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.App.ViewModels;
-using BaBaBooeyStrap.App.Views.Pages;
+using BaBaBooeyStrap.App.Views;
+using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Models;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Storage;
 using FluentAssertions;
@@ -107,14 +109,14 @@ public sealed partial class LocalizationAndThemeTests : IDisposable
 
         service.CurrentLanguageTag.Should().Be(LocalizationService.EnglishTag);
         service.GetString("Str_MainWindow_Save").Should().Be("Save");
-        service.GetEnumDisplay(Theme.Dark).Should().Be("Dark");
+        service.GetEnumDisplay(ThemeMode.Dark).Should().Be("Dark");
 
         service.ApplyLanguage(AppLanguage.TraditionalChinese);
 
         observedTags.Should().ContainSingle().Which.Should().Be(LocalizationService.TraditionalChineseTag);
         service.CurrentLanguageTag.Should().Be(LocalizationService.TraditionalChineseTag);
         service.GetString("Str_MainWindow_Save").Should().Be("儲存");
-        service.GetEnumDisplay(Theme.Dark).Should().Be("深色");
+        service.GetEnumDisplay(ThemeMode.Dark).Should().Be("深色");
         service.GetEnumDisplay(CleanerOptions.TwoWeeks).Should().Be("2 週");
         service.GetString("NonExistent_Localization_Key").Should().Be("NonExistent_Localization_Key");
 
@@ -148,8 +150,7 @@ public sealed partial class LocalizationAndThemeTests : IDisposable
             var vm = new MainWindowViewModel(settings);
 
             vm.NavigationTabs.Should().Equal(
-                "Accounts", "FastFlags", "Mods", "Appearance", "Behaviour",
-                "Channel", "Global Settings", "Shortcuts", "About");
+                "Home", "Accounts", "Studio", "Companion", "Settings");
 
             vm.WindowIntegrations.AvailableLanguages.Should().Contain(new[]
             {
@@ -166,8 +167,7 @@ public sealed partial class LocalizationAndThemeTests : IDisposable
             vm.LaunchSettings.CdnTestResult.Should().Be("尚未測試");
             vm.AccountManagement.MultiInstanceStatusText.Should().StartWith("多開狀態：");
             vm.NavigationTabs.Should().Equal(
-                "Accounts", "FastFlags", "Mods", "Appearance", "Behaviour",
-                "Channel", "Global Settings", "Shortcuts", "About");
+                "Home", "Accounts", "Studio", "Companion", "Settings");
         }
         finally
         {
@@ -176,107 +176,99 @@ public sealed partial class LocalizationAndThemeTests : IDisposable
     }
 
     [Theory]
-    [InlineData(Theme.Light, SystemTheme.Dark, ApplicationTheme.Light)]
-    [InlineData(Theme.Dark, SystemTheme.Light, ApplicationTheme.Dark)]
-    [InlineData(Theme.Default, SystemTheme.Light, ApplicationTheme.Light)]
-    [InlineData(Theme.Default, SystemTheme.HCWhite, ApplicationTheme.Light)]
-    [InlineData(Theme.Default, SystemTheme.Dark, ApplicationTheme.Dark)]
-    [InlineData(Theme.Default, SystemTheme.HCBlack, ApplicationTheme.Dark)]
-    public void ThemeService_ResolveApplicationTheme_RespectsLightDarkAndDefaultSystemTheme(
-        Theme requestedTheme,
+    [InlineData(ThemeMode.Light, SystemTheme.Dark, ApplicationTheme.Light)]
+    [InlineData(ThemeMode.Dark, SystemTheme.Light, ApplicationTheme.Dark)]
+    [InlineData(ThemeMode.System, SystemTheme.Light, ApplicationTheme.Light)]
+    [InlineData(ThemeMode.System, SystemTheme.HCWhite, ApplicationTheme.Light)]
+    [InlineData(ThemeMode.System, SystemTheme.Dark, ApplicationTheme.Dark)]
+    [InlineData(ThemeMode.System, SystemTheme.HCBlack, ApplicationTheme.Dark)]
+    public void ThemeService_ResolveApplicationTheme_RespectsLightDarkAndSystemThemeMode(
+        ThemeMode requestedThemeMode,
         SystemTheme simulatedSystemTheme,
         ApplicationTheme expectedAppTheme)
     {
-        var resolved = ThemeService.ResolveApplicationTheme(requestedTheme, simulatedSystemTheme);
+        var resolved = ThemeService.ResolveApplicationTheme(requestedThemeMode, simulatedSystemTheme);
         resolved.Should().Be(expectedAppTheme);
     }
 
     [Fact]
-    public void AllPages_OnStaThread_SetDynamicTextFillColorPrimaryForeground()
+    public void AllUiSkinsAndPalettes_OnStaThread_MaintainReadableTextContrastAcrossDarkAndLight()
     {
-        Exception? threadEx = null;
-        var pageColors = new Dictionary<string, Color>();
-        Color? lightThemeColor = null;
+        int checkedCombinations = 0;
+        Color? darkTextColor = null;
+        Color? lightTextColor = null;
 
-        var thread = new Thread(() =>
+        StaWpfRunner.Run(() =>
         {
-            Window? host = null;
+            MainWindow? window = null;
             try
             {
-                _ = System.IO.Packaging.PackUriHelper.UriSchemePack;
                 LocalizationService.Instance.ApplyLanguage(AppLanguage.TraditionalChinese);
 
-                host = new Window();
-                var darkTheme = new ThemesDictionary { Theme = ApplicationTheme.Dark };
-                host.Resources.MergedDictionaries.Add(darkTheme);
-                host.Resources.MergedDictionaries.Add(new ControlsDictionary());
-                host.Resources.MergedDictionaries.Add(new ResourceDictionary
+                foreach (var skin in Enum.GetValues<UiStyle>())
+                {
+                    foreach (var palette in Enum.GetValues<ThemePalette>())
+                    {
+                        var darkTokens = UiSkinVisualTokens.Resolve(skin, palette, isLight: false);
+                        double darkLum = (0.2126 * darkTokens.TextPrimaryColor.R + 0.7152 * darkTokens.TextPrimaryColor.G + 0.0722 * darkTokens.TextPrimaryColor.B) / 255.0;
+                        darkLum.Should().BeGreaterThan(0.6, $"{skin}/{palette} dark mode primary text must be light-colored (actual {darkTokens.TextPrimaryColor})");
+
+                        var lightTokens = UiSkinVisualTokens.Resolve(skin, palette, isLight: true);
+                        double lightLum = (0.2126 * lightTokens.TextPrimaryColor.R + 0.7152 * lightTokens.TextPrimaryColor.G + 0.0722 * lightTokens.TextPrimaryColor.B) / 255.0;
+                        lightLum.Should().BeLessThan(0.3, $"{skin}/{palette} light mode primary text must be dark-colored (actual {lightTokens.TextPrimaryColor})");
+
+                        checkedCombinations += 2;
+                    }
+                }
+
+                string tempDir = Path.Combine(Path.GetTempPath(), $"BBBS_LocTheme_{Guid.NewGuid():N}");
+                var paths = new PathProvider(tempDir);
+                paths.EnsureDirectoriesExist();
+                var settingsMgr = new JsonManager<Settings>(paths.SettingsFile);
+                settingsMgr.Prop.ThemeMode = ThemeMode.Dark;
+                var stateMgr = new JsonManager<State>(paths.StateFile);
+                var vm = new MainWindowViewModel(settingsMgr.Prop, paths: paths, stateManager: stateMgr);
+
+                window = new MainWindow(vm, settingsMgr, stateMgr, paths: paths, skipWebViewInit: true)
+                {
+                    Width = 960,
+                    Height = 640,
+                    Left = -8000,
+                    Top = -8000,
+                    ShowActivated = false,
+                    ShowInTaskbar = false
+                };
+                window.Resources.MergedDictionaries.Add(new ThemesDictionary { Theme = ApplicationTheme.Dark });
+                window.Resources.MergedDictionaries.Add(new ControlsDictionary());
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary
                 {
                     Source = new Uri("pack://application:,,,/BaBaBooeyStrap;component/Resources/Styles/AppResources.xaml", UriKind.Absolute)
                 });
+                window.Show();
+                StaWpfRunner.PumpDispatcher();
 
-                Page[] pages =
-                {
-                    new AccountsPage(),
-                    new AppearancePage(),
-                    new BehaviourPage(),
-                    new ChannelPage(),
-                    new FastFlagsPage(),
-                    new GlobalSettingsPage(),
-                    new ModsPage(),
-                    new ShortcutsPage(),
-                    new AboutPage()
-                };
+                var darkBrush = window.LoadingTitle.Foreground as SolidColorBrush;
+                darkBrush.Should().NotBeNull();
+                darkTextColor = darkBrush!.Color;
+                ((0.2126 * darkBrush.Color.R + 0.7152 * darkBrush.Color.G + 0.0722 * darkBrush.Color.B) / 255.0).Should().BeGreaterThan(0.6);
 
-                foreach (var page in pages)
-                {
-                    host.Content = page;
-
-                    var brush = page.Foreground as SolidColorBrush;
-                    brush.Should().NotBeNull($"{page.GetType().Name}.Foreground must resolve to a SolidColorBrush in Dark theme");
-                    Color c = brush!.Color;
-                    pageColors[page.GetType().Name] = c;
-
-                    double luminance = (0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B) / 255.0;
-                    luminance.Should().BeGreaterThan(0.6, $"{page.GetType().Name} must have light-colored text in Dark mode (actual {c})");
-
-                    var textBrush = System.Windows.Documents.TextElement.GetForeground(page) as SolidColorBrush;
-                    textBrush.Should().NotBeNull($"{page.GetType().Name} TextElement.Foreground must resolve to a SolidColorBrush in Dark theme");
-                    double textLuminance = (0.2126 * textBrush!.Color.R + 0.7152 * textBrush.Color.G + 0.0722 * textBrush.Color.B) / 255.0;
-                    textLuminance.Should().BeGreaterThan(0.6, $"{page.GetType().Name} TextElement.Foreground must be light-colored in Dark mode (actual {textBrush.Color})");
-                }
-
-                // Swap to Light theme dynamically on the last attached page (AboutPage)
-                int themeIndex = host.Resources.MergedDictionaries.IndexOf(darkTheme);
-                host.Resources.MergedDictionaries[themeIndex] = new ThemesDictionary { Theme = ApplicationTheme.Light };
-
-                var lastPage = pages[^1];
-                var lightBrush = lastPage.Foreground as SolidColorBrush;
-                lightBrush.Should().NotBeNull("AboutPage.Foreground must resolve to a SolidColorBrush in Light theme");
-                lightThemeColor = lightBrush!.Color;
-                double lightLuminance = (0.2126 * lightBrush.Color.R + 0.7152 * lightBrush.Color.G + 0.0722 * lightBrush.Color.B) / 255.0;
-                lightLuminance.Should().BeLessThan(0.3, $"AboutPage must switch to dark text in Light mode (actual {lightBrush.Color})");
-            }
-            catch (Exception ex)
-            {
-                threadEx = ex;
+                vm.WindowIntegrations.CurrentThemeMode = ThemeMode.Light;
+                StaWpfRunner.PumpDispatcher();
+                var lightBrush = window.LoadingTitle.Foreground as SolidColorBrush;
+                lightBrush.Should().NotBeNull();
+                lightTextColor = lightBrush!.Color;
+                ((0.2126 * lightBrush.Color.R + 0.7152 * lightBrush.Color.G + 0.0722 * lightBrush.Color.B) / 255.0).Should().BeLessThan(0.3);
             }
             finally
             {
-                if (host != null)
-                {
-                    host.Content = null;
-                }
+                window?.ForceClose();
+                StaWpfRunner.PumpDispatcher();
                 LocalizationService.Instance.ApplyLanguage(AppLanguage.English);
             }
         });
 
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join(TimeSpan.FromSeconds(20));
-
-        threadEx.Should().BeNull();
-        pageColors.Should().HaveCount(9);
-        lightThemeColor.Should().NotBeNull();
+        checkedCombinations.Should().Be(Enum.GetValues<UiStyle>().Length * Enum.GetValues<ThemePalette>().Length * 2);
+        darkTextColor.Should().NotBeNull();
+        lightTextColor.Should().NotBeNull();
     }
 }

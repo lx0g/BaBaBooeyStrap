@@ -10,6 +10,28 @@ public interface ICdnMirrorSelector
 
     Task<string> ResolveOptimalCdnUrlAsync(
         CancellationToken ct = default);
+
+    async Task<IReadOnlyList<string>> ResolveOrderedCdnUrlsAsync(
+        bool forceRefresh = false,
+        CancellationToken ct = default)
+    {
+        string primary = await ResolveOptimalCdnUrlAsync(ct).ConfigureAwait(false);
+        var ordered = new List<string>();
+        if (!string.IsNullOrWhiteSpace(primary))
+        {
+            ordered.Add(primary);
+        }
+
+        foreach (string mirror in CdnMirrorSelectorDefaults.GlobalMirrors)
+        {
+            if (!ordered.Contains(mirror, StringComparer.OrdinalIgnoreCase))
+            {
+                ordered.Add(mirror);
+            }
+        }
+
+        return ordered;
+    }
 }
 
 public static class CdnMirrorSelectorDefaults

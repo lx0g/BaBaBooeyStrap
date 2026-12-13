@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using BaBaBooeyStrap.Core.Networking;
 
 namespace BaBaBooeyStrap.Core.Roblox;
 
@@ -22,20 +23,23 @@ public sealed class RobloxAuthService : IRobloxAuthService
         }
         else
         {
-            var handler = CreateDefaultHandler();
-            _httpClient = new HttpClient(handler, disposeHandler: true)
-            {
-                Timeout = TimeSpan.FromSeconds(15)
-            };
-            _disposeClient = true;
+            _httpClient = AppHttpClientFactory.Shared.CreateClient(AppHttpClientNames.RobloxApi);
+            _disposeClient = false;
         }
+    }
+
+    public RobloxAuthService(IAppHttpClientFactory httpClientFactory)
+    {
+        ArgumentNullException.ThrowIfNull(httpClientFactory);
+        _httpClient = httpClientFactory.CreateClient(AppHttpClientNames.RobloxApi);
+        _disposeClient = false;
     }
 
     internal static SocketsHttpHandler CreateDefaultHandler() => new()
     {
         UseCookies = false,
         AllowAutoRedirect = false,
-        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
         AutomaticDecompression = DecompressionMethods.All
     };
 
@@ -543,10 +547,11 @@ public sealed class RobloxAuthService : IRobloxAuthService
             }
 
             string? thumbnailUrl = null;
-            using (var thumbReq = CreateAnonymousGetRequest(
-                $"https://thumbnails.roblox.com/v1/games/icons?universeIds={universeId.Value}&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false"))
-            using (var thumbRes = await _httpClient.SendAsync(thumbReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+            try
             {
+                using var thumbReq = CreateAnonymousGetRequest(
+                    $"https://thumbnails.roblox.com/v1/games/icons?universeIds={universeId.Value}&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false");
+                using var thumbRes = await _httpClient.SendAsync(thumbReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (thumbRes.IsSuccessStatusCode)
                 {
                     string thumbJson = await ReadBoundedStringAsync(thumbRes.Content, MaxJsonResponseBytes, ct).ConfigureAwait(false);
@@ -560,6 +565,14 @@ public sealed class RobloxAuthService : IRobloxAuthService
                         thumbnailUrl = TryGetOptionalNonEmptyString(thumbArr[0], "imageUrl");
                     }
                 }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                thumbnailUrl = null;
             }
 
             return new RobloxGameInfo(placeId, universeId.Value, gameName, thumbnailUrl);

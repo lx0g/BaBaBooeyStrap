@@ -5,13 +5,22 @@
     <conv:LocalizedEnumMultiConverter x:Key="LocalizedEnumMultiConverter" />
     <conv:LocalizedFormatMultiConverter x:Key="LocalizedFormatMultiConverter" />
     <conv:HexStringToBrushConverter x:Key="HexStringToBrushConverter" />
+    <conv:BoolToVisibilityConverter x:Key="BoolToVisibilityConverter" />
+    <conv:NullOrEmptyToVisibilityConverter x:Key="NullOrEmptyToVisibilityConverter" />
+    <conv:InverseBoolConverter x:Key="InverseBoolConverter" />
 
     <SolidColorBrush x:Key="AppWarningForegroundBrush" Color="#FFF59E0B" />
     <SolidColorBrush x:Key="AppWarningBackgroundBrush" Color="#33F59E0B" />
     <SolidColorBrush x:Key="AppWarningBorderBrush" Color="#FFF59E0B" />
 
+    <!-- Fallback workspace palette brushes for standalone page hosting -->
+    <SolidColorBrush x:Key="WorkspaceAccentBrush" Color="#FFB5ADFF" />
+    <SolidColorBrush x:Key="WorkspaceHeroBrush" Color="#FFB5ADFF" />
+    <SolidColorBrush x:Key="WorkspaceHeroInkBrush" Color="#FF221F40" />
+    <SolidColorBrush x:Key="WorkspaceCanvasBrush" Color="#FF191823" />
+
     <DataTemplate x:Key="LocalizedEnumItemTemplate">
-        <TextBlock>
+        <TextBlock TextWrapping="Wrap">
             <TextBlock.Text>
                 <MultiBinding Converter="{x:Static conv:LocalizedEnumMultiConverter.Instance}">
                     <Binding />
@@ -26,5 +35,48 @@
         <Setter Property="TextElement.Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="ScrollViewer.CanContentScroll" Value="False" />
+    </Style>
+
+    <!-- R2 Obsidian Glass & Editorial Motion Styles -->
+    <Style x:Key="GlassCardStyle" TargetType="{x:Type Border}">
+        <Setter Property="CornerRadius" Value="12" />
+        <Setter Property="Padding" Value="16" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+    </Style>
+
+    <Style x:Key="InnerSurfaceCardStyle" TargetType="{x:Type Border}">
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="Padding" Value="12" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Background" Value="{DynamicResource ControlFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+    </Style>
+
+    <Style x:Key="PageHeaderTitleStyle" TargetType="{x:Type TextBlock}">
+        <Setter Property="FontSize" Value="24" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+
+    <Style x:Key="CardSectionTitleStyle" TargetType="{x:Type TextBlock}">
+        <Setter Property="FontSize" Value="15" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+
+    <Style x:Key="MutedCaptionStyle" TargetType="{x:Type TextBlock}">
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Opacity" Value="0.72" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+
+    <Style x:Key="PillBadgeStyle" TargetType="{x:Type Border}">
+        <Setter Property="CornerRadius" Value="12" />
+        <Setter Property="Padding" Value="9,3" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Background" Value="{DynamicResource ControlFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
     </Style>
 </ResourceDictionary>

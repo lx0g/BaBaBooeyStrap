@@ -2,8 +2,13 @@ namespace BaBaBooeyStrap.Core.Models;
 
 public static class FastFlagPresets
 {
-    public static readonly IReadOnlyDictionary<string, string> PresetFlags = new Dictionary<string, string>
+    public static readonly IReadOnlyDictionary<string, string> PresetFlags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
+        { "Rendering.Sky.Gray", "FFlagDebugSkyGray" },
+        { "Rendering.Texture.Enabled", "DFFlagTextureQualityOverrideEnabled" },
+        { "Rendering.Texture.Quality", "DFIntTextureQualityOverride" },
+        { "Rendering.Lighting.PauseVoxelizer", "DFFlagDebugPauseVoxelizer" },
+        { "Accessibility.GrassMotion", "FIntGrassMovementReducedMotionFactor" },
         { "Rendering.ManualFullscreen", "FFlagHandleAltEnterFullscreenManually" },
         { "Rendering.DisableScaling", "DFFlagDisableDPIScale" },
         { "Rendering.MSAA", "FIntDebugForceMSAASamples" },

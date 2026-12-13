@@ -10,10 +10,10 @@ namespace BaBaBooeyStrap.Core.Storage;
 
 public sealed class ProfileBundle
 {
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
-    public string AppVersion { get; set; } = "1.0.0";
+    public string AppVersion { get; set; } = "2.0.0";
     public DateTimeOffset ExportedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public Settings Settings { get; set; } = new();
     public Dictionary<string, object> FastFlags { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -40,7 +40,7 @@ public static class ProfileTransferService
         Settings settings,
         IFastFlagManager fastFlagManager,
         IJoinTargetStore joinTargetStore,
-        string appVersion = "1.0.0",
+        string appVersion = "2.0.0",
         bool includeCustomIntegrations = true,
         bool includePrivateLinks = true)
     {
@@ -85,7 +85,7 @@ public static class ProfileTransferService
         var bundle = new ProfileBundle
         {
             SchemaVersion = ProfileBundle.CurrentSchemaVersion,
-            AppVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.0.0" : appVersion.Trim(),
+            AppVersion = string.IsNullOrWhiteSpace(appVersion) ? "2.0.0" : appVersion.Trim(),
             ExportedAtUtc = DateTimeOffset.UtcNow,
             Settings = clonedSettings,
             FastFlags = flagsCopy,
@@ -137,6 +137,33 @@ public static class ProfileTransferService
         if (bundle.SchemaVersion < 1 || bundle.SchemaVersion > ProfileBundle.CurrentSchemaVersion)
         {
             throw new InvalidDataException($"Unsupported profile schema version: {bundle.SchemaVersion}.");
+        }
+
+        if (bundle.SchemaVersion == 1)
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, nameof(ProfileBundle.Settings), StringComparison.OrdinalIgnoreCase))
+                    {
+                        SettingsMigration.MigrateFromJsonElement(prop.Value, bundle.Settings);
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            bundle.Settings.ExperienceProfiles ??= [];
+            foreach (var profile in bundle.Settings.ExperienceProfiles)
+            {
+                profile?.NormalizeFastFlagOverrides();
+            }
+            bundle.Settings.ModPacks ??= [];
+            bundle.Settings.Companion ??= new CompanionSettings();
+            bundle.Settings.SettingsVersion = Settings.CurrentSettingsVersion;
         }
 
         bundle.Settings.RobloxDomain = SanitizeRobloxDomain(bundle.Settings.RobloxDomain);
@@ -275,6 +302,27 @@ public static class ProfileTransferService
                 continue;
             }
 
+            if (prop.PropertyType == typeof(List<ExperienceProfile>) && prop.CanWrite)
+            {
+                var srcProfiles = prop.GetValue(source) as IEnumerable<ExperienceProfile>;
+                prop.SetValue(destination, srcProfiles != null ? srcProfiles.Where(p => p != null).Select(p => p.Clone()).ToList() : []);
+                continue;
+            }
+
+            if (prop.PropertyType == typeof(List<ModPackConfig>) && prop.CanWrite)
+            {
+                var srcPacks = prop.GetValue(source) as IEnumerable<ModPackConfig>;
+                prop.SetValue(destination, srcPacks != null ? srcPacks.Where(m => m != null).Select(m => m.Clone()).ToList() : []);
+                continue;
+            }
+
+            if (prop.PropertyType == typeof(CompanionSettings) && prop.CanWrite)
+            {
+                var srcCompanion = prop.GetValue(source) as CompanionSettings;
+                prop.SetValue(destination, srcCompanion?.Clone() ?? new CompanionSettings());
+                continue;
+            }
+
             if (prop.Name == nameof(Settings.RobloxDomain) && prop.CanWrite)
             {
                 prop.SetValue(destination, SanitizeRobloxDomain(prop.GetValue(source) as string));
@@ -296,7 +344,7 @@ public static class ProfileTransferService
             {
                 JsonValueKind.True => true,
                 JsonValueKind.False => false,
-                JsonValueKind.Number => el.TryGetInt64(out long l) ? l : el.GetDouble(),
+                JsonValueKind.Number => el.TryGetInt64(out long l) ? (object)l : el.GetDouble(),
                 JsonValueKind.String => el.GetString() ?? string.Empty,
                 JsonValueKind.Null or JsonValueKind.Undefined => null,
                 _ => el.GetRawText()

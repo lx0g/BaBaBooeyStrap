@@ -8,7 +8,7 @@ using BaBaBooeyStrap.Integrations.Matchmaking;
 
 namespace BaBaBooeyStrap.Integrations.Window;
 
-public sealed class RunningInstanceTracker : IRunningInstanceTracker
+public sealed class RunningInstanceTracker : IRunningInstanceTracker, IAsyncDisposable
 {
     private sealed class AccountRegistration
     {
@@ -32,6 +32,7 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
     private readonly IMonitorProvider _monitorProvider;
     private readonly Func<long, RobloxAccount?>? _accountLookupByUserId;
     private readonly Func<IReadOnlyList<ObservedRobloxWindow>>? _windowProbe;
+    private readonly IReadOnlyList<string> _processNames;
     private readonly ILogger _logger;
 
     private readonly object _stateLock = new();
@@ -50,9 +51,11 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
 
     private CancellationTokenSource? _pollCts;
     private Task? _pollTask;
+    private ManualResetEventSlim? _pollExitedSignal;
     private SemaphoreSlim? _refreshSignal;
 
     private Thread? _hookThread;
+    private TaskCompletionSource? _hookExitedTcs;
     private uint _hookThreadId;
     private User32.WinEventDelegate? _winEventDelegate;
     private GCHandle _delegateHandle;
@@ -63,8 +66,22 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
     public event EventHandler<IReadOnlyList<RunningRobloxInstance>>? InstancesRefreshed;
     public event EventHandler<RunningRobloxInstance?>? FocusedInstanceChanged;
 
+    public IReadOnlyList<string> ProcessNames => _processNames;
+
     public RunningInstanceTracker(
         Func<Settings> getSettings,
+        IWin32WindowInterop? interop = null,
+        IMonitorProvider? monitorProvider = null,
+        Func<long, RobloxAccount?>? accountLookupByUserId = null,
+        Func<IReadOnlyList<ObservedRobloxWindow>>? windowProbe = null,
+        ILogger? logger = null)
+        : this(getSettings, null, interop, monitorProvider, accountLookupByUserId, windowProbe, logger)
+    {
+    }
+
+    public RunningInstanceTracker(
+        Func<Settings> getSettings,
+        IEnumerable<string>? processNames,
         IWin32WindowInterop? interop = null,
         IMonitorProvider? monitorProvider = null,
         Func<long, RobloxAccount?>? accountLookupByUserId = null,
@@ -77,6 +94,44 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
         _accountLookupByUserId = accountLookupByUserId;
         _windowProbe = windowProbe;
         _logger = logger ?? Logger.Current;
+        _processNames = NormalizeProcessNames(processNames);
+    }
+
+    private static IReadOnlyList<string> NormalizeProcessNames(IEnumerable<string>? processNames)
+    {
+        if (processNames == null)
+        {
+            return ["RobloxPlayerBeta"];
+        }
+
+        var normalized = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string raw in processNames)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                throw new ArgumentException("Process name cannot be null, empty, or whitespace.", nameof(processNames));
+            }
+
+            string name = Path.GetFileNameWithoutExtension(raw.Trim());
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                throw new ArgumentException($"Invalid process name '{raw}'.", nameof(processNames));
+            }
+
+            if (seen.Add(name))
+            {
+                normalized.Add(name);
+            }
+        }
+
+        if (normalized.Count == 0)
+        {
+            throw new ArgumentException("At least one process name must be provided.", nameof(processNames));
+        }
+
+        return normalized.AsReadOnly();
     }
 
     public IReadOnlyList<RunningRobloxInstance> GetRunningInstances()
@@ -99,6 +154,7 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
     {
         CancellationToken stopToken;
         Thread hookThread;
+        using var readySignal = new ManualResetEventSlim(false);
         TaskCompletionSource<uint> readyTcs;
 
         lock (_stateLock)
@@ -109,17 +165,21 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
 
             _refreshSignal = new SemaphoreSlim(0, 1);
             _pollCts = new CancellationTokenSource();
+            var pollExitedSignal = new ManualResetEventSlim(false);
+            _pollExitedSignal = pollExitedSignal;
             stopToken = _pollCts.Token;
             var signal = _refreshSignal;
-            _pollTask = Task.Run(() => PollLoopAsync(signal, stopToken), stopToken);
+            _pollTask = Task.Run(() => PollLoopAsync(signal, pollExitedSignal, stopToken), stopToken);
 
             readyTcs = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hookExitedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _hookExitedTcs = hookExitedTcs;
             User32.WinEventDelegate localDelegate = HandleWinEvent;
             GCHandle localHandle = GCHandle.Alloc(localDelegate, GCHandleType.Normal);
             _winEventDelegate = localDelegate;
             _delegateHandle = localHandle;
 
-            hookThread = CreateWinEventHookThread(readyTcs, localDelegate, localHandle, stopToken);
+            hookThread = CreateWinEventHookThread(readyTcs, readySignal, hookExitedTcs, localDelegate, localHandle, stopToken);
             _hookThread = hookThread;
         }
 
@@ -127,7 +187,58 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
         hookThread.Start();
         try
         {
-            readyTcs.Task.Wait(TimeSpan.FromSeconds(2), stopToken);
+            readySignal.Wait(TimeSpan.FromSeconds(2), stopToken);
+        }
+        catch
+        {
+        }
+
+        RefreshNow();
+    }
+
+    public async Task StartAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        CancellationToken stopToken;
+        Thread hookThread;
+        TaskCompletionSource<uint> readyTcs;
+
+        lock (_stateLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_running) return;
+            _running = true;
+
+            _refreshSignal = new SemaphoreSlim(0, 1);
+            _pollCts = new CancellationTokenSource();
+            var pollExitedSignal = new ManualResetEventSlim(false);
+            _pollExitedSignal = pollExitedSignal;
+            stopToken = _pollCts.Token;
+            var signal = _refreshSignal;
+            _pollTask = Task.Run(() => PollLoopAsync(signal, pollExitedSignal, stopToken), stopToken);
+
+            readyTcs = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hookExitedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _hookExitedTcs = hookExitedTcs;
+            User32.WinEventDelegate localDelegate = HandleWinEvent;
+            GCHandle localHandle = GCHandle.Alloc(localDelegate, GCHandleType.Normal);
+            _winEventDelegate = localDelegate;
+            _delegateHandle = localHandle;
+
+            hookThread = CreateWinEventHookThread(readyTcs, readySignal: null, hookExitedTcs, localDelegate, localHandle, stopToken);
+            _hookThread = hookThread;
+        }
+
+        hookThread.Start();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopToken);
+        try
+        {
+            await readyTcs.Task.WaitAsync(TimeSpan.FromSeconds(2), linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -139,7 +250,7 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
     public void Stop()
     {
         CancellationTokenSource? cts;
-        Task? pollTask;
+        ManualResetEventSlim? pollExitedSignal;
         SemaphoreSlim? signal;
         Thread? hookThread;
         uint hookThreadId;
@@ -150,8 +261,9 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
             _running = false;
             cts = _pollCts;
             _pollCts = null;
-            pollTask = _pollTask;
             _pollTask = null;
+            pollExitedSignal = _pollExitedSignal;
+            _pollExitedSignal = null;
             signal = _refreshSignal;
             _refreshSignal = null;
             hookThread = _hookThread;
@@ -165,7 +277,7 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
             try { _interop.PostThreadMessage(hookThreadId, User32.WM_QUIT, nint.Zero, nint.Zero); } catch { }
         }
 
-        if (hookThread != null && hookThread.IsAlive)
+        if (hookThread != null && hookThread.IsAlive && Thread.CurrentThread != hookThread)
         {
             try { hookThread.Join(TimeSpan.FromSeconds(1)); } catch { }
         }
@@ -173,12 +285,79 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
         if (cts != null)
         {
             try { cts.Cancel(); } catch { }
-            if (pollTask != null)
+            if (pollExitedSignal != null)
             {
-                try { pollTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
+                bool exited = false;
+                try { exited = pollExitedSignal.Wait(TimeSpan.FromSeconds(1)); } catch { }
+                if (exited)
+                {
+                    try { pollExitedSignal.Dispose(); } catch { }
+                }
             }
             try { cts.Dispose(); } catch { }
         }
+        else
+        {
+            try { pollExitedSignal?.Dispose(); } catch { }
+        }
+
+        if (signal != null)
+        {
+            try { signal.Dispose(); } catch { }
+        }
+    }
+
+    public async Task StopAsync(CancellationToken ct = default)
+    {
+        CancellationTokenSource? cts;
+        Task? pollTask;
+        ManualResetEventSlim? pollExitedSignal;
+        SemaphoreSlim? signal;
+        TaskCompletionSource? hookExitedTcs;
+        Thread? hookThread;
+        uint hookThreadId;
+
+        lock (_stateLock)
+        {
+            if (!_running) return;
+            _running = false;
+            cts = _pollCts;
+            _pollCts = null;
+            pollTask = _pollTask;
+            _pollTask = null;
+            pollExitedSignal = _pollExitedSignal;
+            _pollExitedSignal = null;
+            signal = _refreshSignal;
+            _refreshSignal = null;
+            hookThread = _hookThread;
+            _hookThread = null;
+            hookExitedTcs = _hookExitedTcs;
+            _hookExitedTcs = null;
+            hookThreadId = _hookThreadId;
+            _hookThreadId = 0;
+        }
+
+        if (hookThreadId != 0)
+        {
+            try { _interop.PostThreadMessage(hookThreadId, User32.WM_QUIT, nint.Zero, nint.Zero); } catch { }
+        }
+
+        if (hookExitedTcs != null && Thread.CurrentThread != hookThread)
+        {
+            try { await hookExitedTcs.Task.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false); } catch { }
+        }
+
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            if (pollTask != null)
+            {
+                try { await pollTask.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false); } catch { }
+            }
+            try { cts.Dispose(); } catch { }
+        }
+
+        try { pollExitedSignal?.Dispose(); } catch { }
 
         if (signal != null)
         {
@@ -720,7 +899,15 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
         try
         {
             using var proc = Process.GetProcessById((int)pid);
-            isRoblox = proc.ProcessName.Equals("RobloxPlayerBeta", StringComparison.OrdinalIgnoreCase);
+            string procName = proc.ProcessName;
+            for (int i = 0; i < _processNames.Count; i++)
+            {
+                if (procName.Equals(_processNames[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    isRoblox = true;
+                    break;
+                }
+            }
         }
         catch
         {
@@ -745,37 +932,44 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
         return true;
     }
 
-    private async Task PollLoopAsync(SemaphoreSlim signal, CancellationToken ct)
+    private async Task PollLoopAsync(SemaphoreSlim signal, ManualResetEventSlim pollExitedSignal, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        try
         {
-            try
+            while (!ct.IsCancellationRequested)
             {
-                await signal.WaitAsync(PollInterval, ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
+                try
+                {
+                    await signal.WaitAsync(PollInterval, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
 
-            if (ct.IsCancellationRequested) break;
+                if (ct.IsCancellationRequested) break;
 
-            try
-            {
-                RefreshNow();
+                try
+                {
+                    RefreshNow();
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn("RunningInstanceTracker", $"Poll iteration failed: {ex.Message}");
+                }
             }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.Warn("RunningInstanceTracker", $"Poll iteration failed: {ex.Message}");
-            }
+        }
+        finally
+        {
+            try { pollExitedSignal.Set(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -810,6 +1004,8 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
 
     private Thread CreateWinEventHookThread(
         TaskCompletionSource<uint> readyTcs,
+        ManualResetEventSlim? readySignal,
+        TaskCompletionSource hookExitedTcs,
         User32.WinEventDelegate localDelegate,
         GCHandle localHandle,
         CancellationToken stopToken)
@@ -825,6 +1021,7 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
                 if (stopToken.IsCancellationRequested)
                 {
                     readyTcs.TrySetResult(0);
+                    try { readySignal?.Set(); } catch (ObjectDisposedException) { }
                     return;
                 }
 
@@ -845,6 +1042,7 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
                 }
 
                 readyTcs.TrySetResult(shouldRun ? currentTid : 0);
+                try { readySignal?.Set(); } catch (ObjectDisposedException) { }
                 if (!shouldRun)
                 {
                     return;
@@ -886,6 +1084,7 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
             {
                 _logger.Debug("RunningInstanceTracker", $"WinEvent hook loop error: {ex.Message}");
                 readyTcs.TrySetResult(0);
+                try { readySignal?.Set(); } catch (ObjectDisposedException) { }
             }
             finally
             {
@@ -904,6 +1103,8 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
                         _hookThreadId = 0;
                     }
                 }
+
+                hookExitedTcs.TrySetResult();
             }
         })
         {
@@ -960,6 +1161,18 @@ public sealed class RunningInstanceTracker : IRunningInstanceTracker
         }
 
         Stop();
+        GC.SuppressFinalize(this);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+
+        await StopAsync().ConfigureAwait(false);
         GC.SuppressFinalize(this);
     }
 }

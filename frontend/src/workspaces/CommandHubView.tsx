@@ -1,0 +1,637 @@
+import { useState } from 'react';
+import { motion } from 'framer-motion';
+import {
+  Activity,
+  ArrowUpRight,
+  Cpu,
+  Crown,
+  Focus,
+  Layers,
+  LayoutGrid,
+  Maximize2,
+  Play,
+  Plus,
+  Rocket,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import type { AppStateSnapshotDto, WorkspaceId } from '../bridge/types';
+import { getSpringConfig } from '../skins/tokens';
+import { SpotlightCard } from '../components/SpotlightCard';
+import { SlideOverDrawer } from '../components/SlideOverDrawer';
+
+interface CommandHubViewProps {
+  state: AppStateSnapshotDto;
+  isZh: boolean;
+  onNavigate: (ws: WorkspaceId) => void;
+  onInvoke: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
+  onNotify?: (message: string, variant?: 'success' | 'error' | 'warning') => void;
+  onIgniteLaunch: () => void;
+}
+
+export function CommandHubView({
+  state,
+  isZh,
+  onNavigate,
+  onInvoke,
+  onNotify,
+  onIgniteLaunch,
+}: CommandHubViewProps) {
+  const skin = state.appearance.uiStyle;
+  const intensity = state.appearance.animationIntensity;
+  const spring = getSpringConfig(skin);
+  const reduced = intensity === 'Reduced';
+
+  const [addTargetOpen, setAddTargetOpen] = useState(false);
+  const [targetName, setTargetName] = useState('');
+  const [targetInput, setTargetInput] = useState('');
+  const [targetJobId, setTargetJobId] = useState('');
+
+  const primaryAcc = state.accounts.items.find((a) => a.isPrimary) ?? state.accounts.items[0];
+  const running = state.multiInstance.runningInstances;
+  const hasTarget = Boolean(state.accounts.launchTargetInput?.trim());
+  const activeProfile =
+    state.studio.experienceProfiles.find((p) => p.id === state.studio.activeDefaultProfileId) ??
+    state.studio.experienceProfiles[0];
+
+  const handleLaunchResponse = (res: { launched?: boolean; error?: string; needsTarget?: boolean } | undefined) => {
+    if (res && res.launched === false && res.error) {
+      onNotify?.(res.error, res.needsTarget ? 'warning' : 'error');
+    }
+  };
+
+  const handleSaveTarget = async () => {
+    if (!targetInput.trim()) return;
+    await onInvoke('targets.addOrSave', {
+      name: targetName.trim() || targetInput.trim(),
+      targetInput: targetInput.trim(),
+      jobId: targetJobId.trim(),
+      isFollowUser: false,
+    });
+    setTargetName('');
+    setTargetInput('');
+    setTargetJobId('');
+    setAddTargetOpen(false);
+  };
+
+  return (
+    <div className="space-y-4 pb-6">
+      {/* Immersive Kinetic Launch Hero */}
+      <SpotlightCard skin={skin} intensity={intensity} tilt className="overflow-hidden p-6">
+        <div className="relative flex flex-col justify-between gap-6 lg:flex-row lg:items-center">
+          <div className="min-w-0 flex-1 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold tracking-wider uppercase"
+                style={{
+                  borderRadius: 'var(--ui-radius-pill)',
+                  background: 'var(--ui-accent-soft)',
+                  color: 'var(--ui-accent)',
+                }}
+              >
+                <Sparkles className="h-3 w-3" />
+                {isZh ? '空間啟動樞紐 · 2.0' : 'COMMAND HUB · V2.0'}
+              </span>
+              {activeProfile && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('Studio')}
+                  className="inline-flex cursor-pointer items-center gap-1.5 border px-2.5 py-1 text-[11px] font-medium text-[var(--ui-text-secondary)] hover:border-[var(--ui-accent)]"
+                  style={{
+                    borderRadius: 'var(--ui-radius-pill)',
+                    borderColor: 'var(--ui-border)',
+                    background: 'var(--ui-surface-elevated)',
+                  }}
+                >
+                  <Layers className="h-3 w-3 text-[var(--ui-accent-2)]" />
+                  {activeProfile.name}
+                </button>
+              )}
+              <span
+                className="inline-flex items-center gap-1.5 border px-2.5 py-1 font-mono-code text-[11px]"
+                style={{
+                  borderRadius: 'var(--ui-radius-pill)',
+                  borderColor: 'var(--ui-border)',
+                  color: state.multiInstance.ownsMutex ? 'var(--ui-success)' : 'var(--ui-text-muted)',
+                }}
+              >
+                <ShieldCheck className="h-3 w-3" />
+                {state.multiInstance.ownsMutex
+                  ? isZh
+                    ? '多開互斥已就緒'
+                    : 'MUTEX READY'
+                  : state.multiInstance.mutexBadgeText || (isZh ? '待命中' : 'STANDBY')}
+              </span>
+            </div>
+
+            <div>
+              <h2 className="font-display text-3xl font-black tracking-tight text-[var(--ui-text)] sm:text-4xl">
+                {state.accounts.resolvedGameName
+                  ? state.accounts.resolvedGameName
+                  : isZh
+                  ? '準備好進入 Roblox 世界'
+                  : 'Ready to Launch Roblox'}
+              </h2>
+              <p className="mt-1 max-w-xl text-[13px] text-[var(--ui-text-secondary)]">
+                {isZh
+                  ? `已就緒頻道 ${state.channel.channel} · ${state.studio.fastFlagCount} 項 FastFlags · ${state.studio.modPacks.filter((m) => m.enabled).length} 組啟用模組`
+                  : `Channel ${state.channel.channel} · ${state.studio.fastFlagCount} FastFlags · ${state.studio.modPacks.filter((m) => m.enabled).length} active ModPacks`}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <motion.button
+                type="button"
+                whileHover={reduced ? undefined : { scale: 1.03 }}
+                whileTap={reduced ? undefined : { scale: 0.96 }}
+                transition={spring}
+                disabled={state.accounts.isLaunching}
+                onClick={async () => {
+                  onIgniteLaunch();
+                  const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.roblox');
+                  handleLaunchResponse(res);
+                }}
+                className="ui-btn ui-btn-primary !px-6 !py-3 !text-[14px]"
+              >
+                <Rocket className="h-4 w-4" />
+                {hasTarget
+                  ? isZh
+                    ? '加入目標遊戲'
+                    : 'Join Active Target'
+                  : isZh
+                  ? '啟動 Roblox 主頁'
+                  : 'Launch Roblox Home'}
+              </motion.button>
+
+              {hasTarget && (
+                <button
+                  type="button"
+                  disabled={state.accounts.isLaunching}
+                  onClick={async () => {
+                    onIgniteLaunch();
+                    const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.roblox', {
+                      forceHome: true,
+                    });
+                    handleLaunchResponse(res);
+                  }}
+                  className="ui-btn !px-4 !py-3"
+                >
+                  {isZh ? '僅啟動主頁' : 'Launch Home Only'}
+                </button>
+              )}
+
+              {primaryAcc && (
+                <motion.button
+                  type="button"
+                  whileHover={reduced ? undefined : { scale: 1.02 }}
+                  whileTap={reduced ? undefined : { scale: 0.97 }}
+                  transition={spring}
+                  disabled={state.accounts.isLaunching}
+                  onClick={async () => {
+                    onIgniteLaunch();
+                    const res = await onInvoke<{ launched?: boolean; error?: string; needsTarget?: boolean }>(
+                      'launch.primary'
+                    );
+                    handleLaunchResponse(res);
+                    if (res?.needsTarget) onNavigate('Accounts');
+                  }}
+                  className="ui-btn !px-4 !py-3"
+                >
+                  <Crown className="h-4 w-4 text-[var(--ui-warning)]" />
+                  <span>
+                    {isZh ? `主帳號加入 (${primaryAcc.username})` : `Join as Primary (${primaryAcc.username})`}
+                  </span>
+                </motion.button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => onNavigate('Settings')}
+                className="ui-btn !px-4 !py-3 text-[var(--ui-text-secondary)]"
+              >
+                {isZh ? '切換介面風格' : 'Switch Skin'}
+                <ArrowUpRight className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Right Live Telemetry / Decorative Kinetic Orb */}
+          <div
+            className="flex shrink-0 flex-col justify-between gap-3 border p-4 lg:w-[275px]"
+            style={{
+              borderRadius: 'var(--ui-radius-control)',
+              background: 'var(--ui-surface-elevated)',
+              borderColor: 'var(--ui-border)',
+            }}
+          >
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-mono-code uppercase text-[var(--ui-text-muted)]">
+                {isZh ? '系統狀態' : 'TELEMETRY'}
+              </span>
+              <span className="font-mono-code text-[var(--ui-success)]">
+                {state.channel.channel.toUpperCase()}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="border p-2" style={{ borderRadius: 'var(--ui-radius-control)', borderColor: 'var(--ui-border)' }}>
+                <div className="font-display text-xl font-bold text-[var(--ui-text)]">{state.accounts.items.length}</div>
+                <div className="text-[10.5px] text-[var(--ui-text-muted)]">{isZh ? '帳號' : 'Accounts'}</div>
+              </div>
+              <div className="border p-2" style={{ borderRadius: 'var(--ui-radius-control)', borderColor: 'var(--ui-border)' }}>
+                <div className="font-display text-xl font-bold text-[var(--ui-accent)]">{running.length}</div>
+                <div className="text-[10.5px] text-[var(--ui-text-muted)]">{isZh ? '運行中' : 'Running'}</div>
+              </div>
+              <div className="border p-2" style={{ borderRadius: 'var(--ui-radius-control)', borderColor: 'var(--ui-border)' }}>
+                <div className="font-display text-xl font-bold text-[var(--ui-text)]">{state.accounts.savedTargets.length}</div>
+                <div className="text-[10.5px] text-[var(--ui-text-muted)]">{isZh ? '目標' : 'Targets'}</div>
+              </div>
+            </div>
+            <div className="truncate font-mono-code text-[11px] text-[var(--ui-text-muted)]">
+              {state.channel.installedPlayerVersion || 'Roblox Player Ready'}
+            </div>
+          </div>
+        </div>
+      </SpotlightCard>
+
+      {/* Live Running Instances Command Strip */}
+      {running.length > 0 && (
+        <SpotlightCard skin={skin} intensity={intensity} delay={0.05} className="p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-[var(--ui-success)]" />
+              <h3 className="font-display text-sm font-bold text-[var(--ui-text)]">
+                {isZh ? '即時實例控制列' : 'Live Instances Control Strip'}
+              </h3>
+            </div>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={() => void onInvoke('instances.tile')} className="ui-btn !px-3 !py-1.5 !text-xs">
+                <LayoutGrid className="h-3.5 w-3.5" />
+                {isZh ? '一鍵平鋪' : 'Tile Grid'}
+              </button>
+              <button type="button" onClick={() => void onInvoke('instances.toggleFloatingBar')} className="ui-btn !px-3 !py-1.5 !text-xs">
+                {isZh ? '懸浮切換列' : 'Floating Bar'}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid gap-2.5 md:grid-cols-2">
+            {running.map((inst) => (
+              <div
+                key={inst.processId}
+                className="flex items-center justify-between gap-3 border px-3.5 py-2.5"
+                style={{
+                  borderRadius: 'var(--ui-radius-control)',
+                  background: 'var(--ui-surface-elevated)',
+                  borderColor: inst.isFocused ? 'var(--ui-accent)' : 'var(--ui-border)',
+                }}
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ background: inst.isFocused ? 'var(--ui-success)' : 'var(--ui-text-muted)' }}
+                    />
+                    <span className="truncate text-[13px] font-semibold text-[var(--ui-text)]">
+                      {inst.accountUsername || inst.title}
+                    </span>
+                    <span className="font-mono-code text-[10.5px] text-[var(--ui-text-muted)]">
+                      PID {inst.processId}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 truncate text-[11px] text-[var(--ui-text-muted)]">{inst.title}</div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    title={isZh ? '聚焦視窗' : 'Focus'}
+                    onClick={() => void onInvoke('instances.focus', { pid: inst.processId })}
+                    className="ui-btn !p-1.5"
+                  >
+                    <Focus className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    title={isZh ? '切換靜音 (WASAPI)' : 'Toggle Mute'}
+                    onClick={() => void onInvoke('instances.muteToggle', { pid: inst.processId })}
+                    className="ui-btn !p-1.5"
+                  >
+                    {inst.isMuted ? <VolumeX className="h-3.5 w-3.5 text-[var(--ui-warning)]" /> : <Volume2 className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    title={isZh ? '切換無邊框' : 'Toggle Borderless'}
+                    onClick={() => void onInvoke('instances.borderlessToggle', { pid: inst.processId })}
+                    className="ui-btn !p-1.5"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    title={isZh ? '關閉實例' : 'Close'}
+                    onClick={() => void onInvoke('instances.close', { pid: inst.processId })}
+                    className="ui-btn !p-1.5 hover:!border-rose-500/60 hover:!text-rose-400"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </SpotlightCard>
+      )}
+
+      {/* Bento Row: Saved Targets + Account Quick Switch */}
+      <div className="grid gap-4 lg:grid-cols-12">
+        <SpotlightCard skin={skin} intensity={intensity} delay={0.08} className="p-5 lg:col-span-7">
+          <div className="mb-3.5 flex items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-base font-bold text-[var(--ui-text)]">
+                {isZh ? '常用啟動目標' : 'Saved Launch Targets'}
+              </h3>
+              <p className="text-xs text-[var(--ui-text-muted)]">
+                {isZh ? '點擊目標直接以當前主帳號或選定帳號進場' : 'One-click join with your active account'}
+              </p>
+            </div>
+            <button type="button" onClick={() => setAddTargetOpen(true)} className="ui-btn !px-3 !py-1.5 !text-xs">
+              <Plus className="h-3.5 w-3.5" />
+              {isZh ? '新增目標' : 'Add Target'}
+            </button>
+          </div>
+
+          {state.accounts.savedTargets.length === 0 ? (
+            <div
+              className="flex flex-col items-center justify-center border border-dashed py-8 text-center text-xs text-[var(--ui-text-muted)]"
+              style={{ borderRadius: 'var(--ui-radius-control)', borderColor: 'var(--ui-border)' }}
+            >
+              {isZh ? '尚未儲存遊戲目標，點右上角新增 PlaceId 或私人伺服器連結。' : 'No saved targets yet. Add a Place ID or private server link.'}
+            </div>
+          ) : (
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {state.accounts.savedTargets.map((tgt) => (
+                <div
+                  key={tgt.id}
+                  onClick={async () => {
+                    onIgniteLaunch();
+                    const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.target', {
+                      targetInput: tgt.targetInput,
+                      jobId: tgt.jobId ?? '',
+                    });
+                    handleLaunchResponse(res);
+                  }}
+                  className="group flex cursor-pointer items-center justify-between gap-2 border p-3.5 transition-all hover:border-[var(--ui-accent)]"
+                  style={{
+                    borderRadius: 'var(--ui-radius-control)',
+                    background: 'var(--ui-surface-elevated)',
+                    borderColor: 'var(--ui-border)',
+                  }}
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-[13.5px] font-bold text-[var(--ui-text)]">{tgt.name}</div>
+                    <div className="truncate font-mono-code text-[11px] text-[var(--ui-text-muted)]">
+                      {tgt.targetInput}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onInvoke('targets.remove', { targetId: tgt.id });
+                      }}
+                      className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--ui-text-muted)] opacity-0 transition-opacity hover:bg-[var(--ui-danger)]/15 hover:text-[var(--ui-danger)] group-hover:opacity-100"
+                      title={isZh ? '刪除目標' : 'Remove target'}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                    <span
+                      className="flex h-8 w-8 shrink-0 items-center justify-center transition-transform group-hover:scale-110"
+                      style={{
+                        borderRadius: 'var(--ui-radius-pill)',
+                        background: 'var(--ui-accent-soft)',
+                        color: 'var(--ui-accent)',
+                      }}
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </SpotlightCard>
+
+        {/* Quick Account Switcher + Shortcuts */}
+        <SpotlightCard skin={skin} intensity={intensity} delay={0.12} className="p-5 lg:col-span-5">
+          <div className="mb-3.5 flex items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-base font-bold text-[var(--ui-text)]">
+                {isZh ? '帳號快切列' : 'Account Roster'}
+              </h3>
+              <p className="text-xs text-[var(--ui-text-muted)]">
+                {isZh ? '快速一鍵啟動或前往管理多帳號' : 'Instant per-account launch'}
+              </p>
+            </div>
+            <button type="button" onClick={() => onNavigate('Accounts')} className="ui-btn !px-3 !py-1.5 !text-xs">
+              {isZh ? '管理' : 'Manage'}
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {state.accounts.items.slice(0, 4).map((acc) => (
+              <div
+                key={acc.id}
+                className="flex items-center justify-between gap-3 border px-3 py-2.5"
+                style={{
+                  borderRadius: 'var(--ui-radius-control)',
+                  background: 'var(--ui-surface-elevated)',
+                  borderColor: acc.isPrimary ? 'var(--ui-border-strong)' : 'var(--ui-border)',
+                }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div
+                    className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden font-bold text-xs"
+                    style={{
+                      borderRadius: 'var(--ui-radius-pill)',
+                      background: 'var(--ui-accent-soft)',
+                      color: 'var(--ui-accent)',
+                    }}
+                  >
+                    {acc.avatarUrl ? (
+                      <img src={acc.avatarUrl} alt={acc.username} className="h-full w-full object-cover" />
+                    ) : (
+                      acc.avatarInitial
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-[var(--ui-text)]">
+                      {acc.username}
+                      {acc.isPrimary && <Crown className="h-3 w-3 text-[var(--ui-warning)]" />}
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--ui-text-muted)]">
+                      {acc.notes || acc.settingsSummary}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onIgniteLaunch();
+                    void onInvoke('launch.account', { accountId: acc.id });
+                  }}
+                  className="ui-btn !px-2.5 !py-1.5 !text-xs"
+                >
+                  <Play className="h-3 w-3" />
+                  {isZh ? '啟動' : 'Play'}
+                </button>
+              </div>
+            ))}
+            {state.accounts.items.length === 0 && (
+              <button
+                type="button"
+                onClick={() => void onInvoke('accounts.add')}
+                className="ui-btn w-full justify-center py-4"
+              >
+                <Plus className="h-4 w-4" />
+                {isZh ? '登入第一個 Roblox 帳號' : 'Add First Roblox Account'}
+              </button>
+            )}
+          </div>
+        </SpotlightCard>
+      </div>
+
+      {/* Quick Feature Portals */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <SpotlightCard
+          skin={skin}
+          intensity={intensity}
+          delay={0.14}
+          onClick={() => onNavigate('Studio')}
+          className="flex items-center justify-between p-4"
+        >
+          <div className="flex items-center gap-3">
+            <Cpu className="h-5 w-5 text-[var(--ui-accent)]" />
+            <div>
+              <div className="text-[13.5px] font-bold text-[var(--ui-text)]">
+                {isZh ? 'FastFlags 與視覺工作室' : 'FastFlags & Mod Studio'}
+              </div>
+              <div className="text-[11px] text-[var(--ui-text-muted)]">
+                {state.studio.fastFlagCount} Flags · {state.studio.selectedSoundPack}
+              </div>
+            </div>
+          </div>
+          <ArrowUpRight className="h-4 w-4 text-[var(--ui-text-muted)]" />
+        </SpotlightCard>
+
+        <SpotlightCard
+          skin={skin}
+          intensity={intensity}
+          delay={0.17}
+          onClick={() => onNavigate('Companion')}
+          className="flex items-center justify-between p-4"
+        >
+          <div className="flex items-center gap-3">
+            <Activity className="h-5 w-5 text-[var(--ui-success)]" />
+            <div>
+              <div className="text-[13.5px] font-bold text-[var(--ui-text)]">
+                {isZh ? '遊戲內 HUD 與跳服雷達' : 'In-Game HUD & Server Hop'}
+              </div>
+              <div className="text-[11px] text-[var(--ui-text-muted)]">
+                {state.companion.hudEnabled
+                  ? isZh
+                    ? 'HUD 執行中'
+                    : 'HUD Active'
+                  : isZh
+                  ? 'HUD 待命中'
+                  : 'HUD Standby'}{' '}
+                · WASAPI
+              </div>
+            </div>
+          </div>
+          <ArrowUpRight className="h-4 w-4 text-[var(--ui-text-muted)]" />
+        </SpotlightCard>
+
+        <SpotlightCard
+          skin={skin}
+          intensity={intensity}
+          delay={0.2}
+          onClick={() => onNavigate('Settings')}
+          className="flex items-center justify-between p-4"
+        >
+          <div className="flex items-center gap-3">
+            <Sparkles className="h-5 w-5 text-[var(--ui-accent-2)]" />
+            <div>
+              <div className="text-[13.5px] font-bold text-[var(--ui-text)]">
+                {isZh ? '3 套介面風格與調色盤' : '3 UI Architectures & Themes'}
+              </div>
+              <div className="text-[11px] text-[var(--ui-text-muted)]">
+                {skin} · {state.appearance.themePalette}
+              </div>
+            </div>
+          </div>
+          <ArrowUpRight className="h-4 w-4 text-[var(--ui-text-muted)]" />
+        </SpotlightCard>
+      </div>
+
+      <SlideOverDrawer
+        open={addTargetOpen}
+        onClose={() => setAddTargetOpen(false)}
+        title={isZh ? '新增快速啟動目標' : 'Add Saved Join Target'}
+        subtitle={isZh ? '支援 PlaceId、遊戲網址或私人伺服器分享連結' : 'Supports Place ID, Roblox URL, or private server share link'}
+        skin={skin}
+        intensity={intensity}
+        widthClass="max-w-[440px]"
+        footer={
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setAddTargetOpen(false)} className="ui-btn">
+              {isZh ? '取消' : 'Cancel'}
+            </button>
+            <button type="button" onClick={() => void handleSaveTarget()} className="ui-btn ui-btn-primary">
+              {isZh ? '儲存目標' : 'Save Target'}
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[var(--ui-text-secondary)]">
+              {isZh ? '顯示名稱' : 'Display Name'}
+            </label>
+            <input
+              value={targetName}
+              onChange={(e) => setTargetName(e.target.value)}
+              placeholder={isZh ? '例：最常遊玩的體驗' : 'e.g., Favorite Experience'}
+              className="ui-input"
+            />
+          </div>
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[var(--ui-text-secondary)]">
+              {isZh ? 'PlaceId 或連結' : 'Place ID or URL'}
+            </label>
+            <input
+              value={targetInput}
+              onChange={(e) => setTargetInput(e.target.value)}
+              placeholder="4111023553"
+              className="ui-input font-mono-code"
+            />
+          </div>
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[var(--ui-text-secondary)]">
+              {isZh ? '指定 JobId (可留空)' : 'Job ID (Optional)'}
+            </label>
+            <input
+              value={targetJobId}
+              onChange={(e) => setTargetJobId(e.target.value)}
+              placeholder={isZh ? '選填伺服器實例 JobId' : 'Optional server instance ID'}
+              className="ui-input font-mono-code"
+            />
+          </div>
+        </div>
+      </SlideOverDrawer>
+    </div>
+  );
+}

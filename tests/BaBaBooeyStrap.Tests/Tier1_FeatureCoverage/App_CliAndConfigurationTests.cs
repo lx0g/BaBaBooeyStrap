@@ -1,11 +1,15 @@
 using System.IO.Pipes;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using BaBaBooeyStrap.App.Services;
+using BaBaBooeyStrap.App.ViewModels;
+using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.Integrations.Discord;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 
@@ -30,55 +34,55 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
         const string protocolUri = "roblox-player:1+launchmode:play+gameinfo:ticket123";
 
         // Act
-        var router = new LaunchSettingsRouter(new[] { protocolUri });
+        var launchSettings = new LaunchSettings(new[] { protocolUri });
 
         // Assert
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
-        router.Settings.RobloxLaunchArgs.Should().Contain(protocolUri);
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+        launchSettings.RobloxLaunchArgs.Should().Contain(protocolUri);
     }
 
     [Fact]
     public void F21_CliRouter_MenuFlag_ActivatesMenuLaunchMode()
     {
         // Arrange
-        var router = new LaunchSettingsRouter(new[] { "-menu" });
+        var launchSettings = new LaunchSettings(new[] { "-menu" });
 
         // Assert
-        router.Settings.MenuFlag.Active.Should().BeTrue();
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.None);
+        launchSettings.MenuFlag.Active.Should().BeTrue();
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.None);
     }
 
     [Fact]
     public void F21_CliRouter_WatcherAndQuietFlags_ParsesBackgroundOptions()
     {
         // Arrange
-        var router = new LaunchSettingsRouter(new[] { "-watcher", "-quiet" });
+        var launchSettings = new LaunchSettings(new[] { "-watcher", "-quiet" });
 
         // Assert
-        router.Settings.WatcherFlag.Active.Should().BeTrue();
-        router.Settings.QuietFlag.Active.Should().BeTrue();
+        launchSettings.WatcherFlag.Active.Should().BeTrue();
+        launchSettings.QuietFlag.Active.Should().BeTrue();
     }
 
     [Fact]
     public void F21_CliRouter_VersionAndChannelFlags_ParsesTargetValues()
     {
         // Arrange
-        var router = new LaunchSettingsRouter(new[] { "-version", "version-4ea8e8", "-channel", "zintegration" });
+        var launchSettings = new LaunchSettings(new[] { "-version", "version-4ea8e8", "-channel", "zintegration" });
 
         // Assert
-        router.Settings.VersionFlag.Data.Should().Be("version-4ea8e8");
-        router.Settings.ChannelFlag.Data.Should().Be("zintegration");
+        launchSettings.VersionFlag.Data.Should().Be("version-4ea8e8");
+        launchSettings.ChannelFlag.Data.Should().Be("zintegration");
     }
 
     [Fact]
     public void F21_CliRouter_UnknownFlags_IgnoredWithoutCrashing()
     {
         // Arrange
-        var router = new LaunchSettingsRouter(new[] { "-someRandomFlag", "--unknownValue", "" });
+        var launchSettings = new LaunchSettings(new[] { "-someRandomFlag", "--unknownValue", "" });
 
         // Assert
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.None);
-        router.Settings.MenuFlag.Active.Should().BeFalse();
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.None);
+        launchSettings.MenuFlag.Active.Should().BeFalse();
     }
 
     // =========================================================================
@@ -89,12 +93,13 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     public void F22_MainWindowModel_NavigationTabs_InitializesAllRequiredPages()
     {
         // Arrange
-        var vm = new MainWindowViewModel(new Settings());
+        using var sandbox = new TestSandboxPaths();
+        using var vm = new MainWindowViewModel(new Settings(), paths: sandbox);
 
         // Assert
-        vm.NavigationTabs.Should().Contain(new[]
+        vm.NavigationTabs.Should().BeEquivalentTo(new[]
         {
-            "Accounts", "FastFlags", "Mods", "Appearance", "Behaviour", "Channel", "Global Settings", "Shortcuts", "About"
+            "Home", "Accounts", "Studio", "Companion", "Settings"
         });
     }
 
@@ -102,34 +107,36 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     public void F22_MainWindowModel_ThemeChange_UpdatesAppThemeProperty()
     {
         // Arrange
-        var settings = new Settings { Theme = Theme.Default };
-        var vm = new MainWindowViewModel(settings);
-        Theme? notifiedTheme = null;
-        vm.ThemeChanged += (s, t) => notifiedTheme = t;
+        using var sandbox = new TestSandboxPaths();
+        var settings = new Settings { ThemeMode = ThemeMode.System };
+        using var vm = new MainWindowViewModel(settings, paths: sandbox);
+        ThemeMode? notifiedTheme = null;
+        vm.WindowIntegrations.ThemeModeChanged += (_, t) => notifiedTheme = t;
 
         // Act
-        vm.CurrentTheme = Theme.Dark;
+        vm.WindowIntegrations.CurrentThemeMode = ThemeMode.Dark;
 
         // Assert
-        vm.CurrentTheme.Should().Be(Theme.Dark);
-        settings.Theme.Should().Be(Theme.Dark);
-        notifiedTheme.Should().Be(Theme.Dark);
+        vm.WindowIntegrations.CurrentThemeMode.Should().Be(ThemeMode.Dark);
+        settings.ThemeMode.Should().Be(ThemeMode.Dark);
+        notifiedTheme.Should().Be(ThemeMode.Dark);
     }
 
     [Fact]
     public void F22_MainWindowModel_AcrylicBackground_BindsOpacityRange()
     {
         // Arrange
+        using var sandbox = new TestSandboxPaths();
         var settings = new Settings();
-        var vm = new MainWindowViewModel(settings);
+        using var vm = new MainWindowViewModel(settings, paths: sandbox);
 
         // Act
-        vm.AcrylicBackgroundOpacity = 200;
-        vm.UseAcrylicBackground = true;
+        vm.WindowIntegrations.AcrylicBackgroundOpacity = 200;
+        vm.WindowIntegrations.UseAcrylicBackground = true;
 
         // Assert
-        vm.AcrylicBackgroundOpacity.Should().Be(200);
-        vm.UseAcrylicBackground.Should().BeTrue();
+        vm.WindowIntegrations.AcrylicBackgroundOpacity.Should().Be(200);
+        vm.WindowIntegrations.UseAcrylicBackground.Should().BeTrue();
         settings.AcrylicBackgroundOpacity.Should().Be(200);
     }
 
@@ -137,11 +144,12 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     public void F22_MainWindowModel_SettingsPersistence_SavesOnTabSwitchOrClose()
     {
         // Arrange
+        using var sandbox = new TestSandboxPaths();
         string file = Path.Combine(_env.RootPath, "settings_vm_save.json");
         var manager = new JsonManager<Settings>(file);
         manager.Prop.BootstrapperTitle = "InitialTitle";
 
-        var vm = new MainWindowViewModel(manager.Prop);
+        using var vm = new MainWindowViewModel(manager.Prop, paths: sandbox);
 
         // Act
         manager.Prop.BootstrapperTitle = "SavedViaVm";
@@ -157,17 +165,18 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     public void F22_MainWindowModel_AccountListBinding_SyncsWithDpapiStore()
     {
         // Arrange
+        using var sandbox = new TestSandboxPaths();
         string accountsFile = Path.Combine(_env.RootPath, "accounts_vm_sync.dat");
         var store = new DpapiAccountStore(accountsFile);
         store.Upsert(new RobloxAccount { UserId = 111, Username = "Acc1" });
         store.Upsert(new RobloxAccount { UserId = 222, Username = "Acc2" });
 
         // Act
-        var vm = new MainWindowViewModel(new Settings(), store);
+        using var vm = new MainWindowViewModel(new Settings(), accountStore: store, paths: sandbox);
 
         // Assert
-        vm.Accounts.Count.Should().Be(2);
-        vm.Accounts.Select(a => a.UserId).Should().Contain(new[] { 111L, 222L });
+        vm.AccountManagement.Accounts.Count.Should().Be(2);
+        vm.AccountManagement.Accounts.Select(a => a.UserId).Should().Contain(new[] { 111L, 222L });
     }
 
     // =========================================================================
@@ -343,7 +352,7 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     public void F25_SystemTray_MinimizeToTray_SetsWindowVisibilityHidden()
     {
         // Arrange
-        using var tray = new NotifyIconWrapper();
+        using var tray = new NotifyIconWrapper(headlessMode: true);
         tray.Initialize();
 
         // Act
@@ -358,17 +367,17 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     public void F25_SystemTray_ContextMenu_ProvidesEssentialActions()
     {
         // Arrange
-        using var tray = new NotifyIconWrapper();
+        using var tray = new NotifyIconWrapper(headlessMode: true);
 
         // Assert
-        tray.ContextMenuActions.Should().Contain(new[] { "Settings", "Launch", "Exit" });
+        tray.ContextMenuActions.Should().Contain(new[] { "Settings", "Launch Roblox", "Exit" });
     }
 
     [Fact]
     public void F25_SystemTray_NotificationBalloon_FormatsLaunchAlert()
     {
         // Arrange
-        using var tray = new NotifyIconWrapper();
+        using var tray = new NotifyIconWrapper(headlessMode: true);
 
         // Act
         tray.ShowBalloonNotification("Roblox Launched", "Account: TestUser1");
@@ -382,7 +391,7 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     public void F25_SystemTray_DoubleClick_RestoresMainWindow()
     {
         // Arrange
-        using var tray = new NotifyIconWrapper();
+        using var tray = new NotifyIconWrapper(headlessMode: true);
         tray.MinimizeToTray();
         tray.IsWindowVisible.Should().BeFalse();
 
@@ -397,7 +406,7 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     public void F25_SystemTray_Dispose_RemovesIconFromTaskbar()
     {
         // Arrange
-        var tray = new NotifyIconWrapper();
+        var tray = new NotifyIconWrapper(headlessMode: true);
         tray.Initialize();
         tray.IsTrayActive.Should().BeTrue();
 
@@ -616,14 +625,14 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
             }
         }
 
-        // Assert: All 28 features meet Tier 1 (>=5) and Tier 2 (>=5) thresholds, plus Tier 3 & Tier 4 thresholds
-        for (int feature = 1; feature <= 28; feature++)
+        // Assert: All 19 BaBaBooeyStrap 2.0 features meet Tier 1 (>=5) and Tier 2 (>=5) thresholds, plus Tier 3 & Tier 4 thresholds
+        for (int feature = 1; feature <= 19; feature++)
         {
             tier1Counts.GetValueOrDefault(feature).Should().BeGreaterThanOrEqualTo(5, $"Feature {feature} must have >= 5 Tier 1 tests");
             tier2Counts.GetValueOrDefault(feature).Should().BeGreaterThanOrEqualTo(5, $"Feature {feature} must have >= 5 Tier 2 tests");
         }
         tier3Count.Should().BeGreaterThanOrEqualTo(28);
-        tier4Count.Should().BeGreaterThanOrEqualTo(5);
+        tier4Count.Should().BeGreaterThanOrEqualTo(8);
     }
 
     // =========================================================================
@@ -666,22 +675,27 @@ public sealed class App_CliAndConfigurationTests : IClassFixture<MockRobloxEnvir
     {
         // Arrange
         string pipeName = $"test-abrupt-pipe-{Guid.NewGuid():N}";
-        var server = new MockDiscordIpcServer(pipeName);
+        using var server = new MockDiscordIpcServer(pipeName);
         server.Start();
 
-        var client = new DiscordRpcClient(pipeName);
-        await client.ConnectAsync(TimeSpan.FromSeconds(2));
+        await using var client = new DiscordRpcService(new DiscordRpcOptions
+        {
+            PipeNameOverride = pipeName,
+            UpdateThrottle = TimeSpan.Zero,
+            AutoReconnect = false
+        });
+        (await client.ConnectAsync()).Should().BeTrue();
         client.IsConnected.Should().BeTrue();
 
         // Act: Server abruptly stops
         server.Dispose();
 
         // Sending activity to dead pipe should not throw unhandled exception
-        Func<Task> act = async () => await client.SetActivityAsync("Details", "State");
+        Func<Task> act = async () => await client.UpdatePresenceAsync(new DiscordActivity(
+            "Details", "State", null, null, null, null, null, null, null));
 
         // Assert
         await act.Should().NotThrowAsync();
-        client.Dispose();
     }
 
     [Fact]

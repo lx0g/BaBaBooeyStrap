@@ -6,7 +6,11 @@ namespace BaBaBooeyStrap.Core.Models;
 
 public class Settings
 {
-    // Bootstrapper Appearance & Identity
+    public const int CurrentSettingsVersion = 2;
+
+    public int SettingsVersion { get; set; } = CurrentSettingsVersion;
+
+    // Bootstrapper Appearance & Identity (v2)
     public BootstrapperStyle BootstrapperStyle { get; set; } = BootstrapperStyle.FluentAeroDialog;
     public BootstrapperIcon BootstrapperIcon { get; set; } = BootstrapperIcon.IconBloxstrap;
     public string BootstrapperTitle { get; set; } = "BaBaBooeyStrap";
@@ -14,23 +18,25 @@ public class Settings
     public RobloxIcon RobloxIcon { get; set; } = RobloxIcon.IconDefault;
     public string RobloxTitle { get; set; } = "Roblox";
     public string RobloxIconCustomLocation { get; set; } = string.Empty;
-    public Theme Theme { get; set; } = Theme.Default;
+    public ThemePalette ThemePalette { get; set; } = ThemePalette.ObsidianIndigo;
+    public ThemeMode ThemeMode { get; set; } = ThemeMode.System;
+    public UiStyle UiStyle { get; set; } = UiStyle.ObsidianFlow;
+    public AnimationIntensity AnimationIntensity { get; set; } = AnimationIntensity.Showcase;
     public AppLanguage Language { get; set; } = AppLanguage.Auto;
     public bool UseAcrylicBackground { get; set; } = false;
     public byte AcrylicBackgroundOpacity { get; set; } = 165;
-    public string? SelectedCustomTheme { get; set; }
+    public bool ReducedMotion { get; set; } = false;
+    public string? CustomThemeName { get; set; }
+    public bool ShowLauncherTrayIcon { get; set; } = true;
 
     // Bootstrapper Behavior & Updates
     public bool CheckForUpdates { get; set; } = true;
-    public bool CheckAppUpdates { get; set; } = true;
+    public bool CheckForAppUpdates { get; set; } = true;
+
     public bool RunOnStartup { get; set; } = false;
     public bool ConfirmLaunches { get; set; } = true;
     public bool BackgroundUpdatesEnabled { get; set; } = false;
-    public bool ForceLocalData { get; set; } = false;
-    public bool StaticDirectory { get; set; } = false;
-    public bool AllowCookieAccess { get; set; } = false;
     public bool WPFSoftwareRender { get; set; } = false;
-    public bool EnableAnalytics { get; set; } = false;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool DeveloperMode { get; set; } = false;
     public bool DebugDisableVersionPackageCleanup { get; set; } = false;
@@ -38,17 +44,21 @@ public class Settings
     // Roblox Channel & Environment
     public string Channel { get; set; } = "production";
     public string RobloxDomain { get; set; } = "roblox.com";
-    public ChannelChangeMode ChannelChangeMode { get; set; } = ChannelChangeMode.Automatic;
-    public DistributorType DistributorType { get; set; } = DistributorType.Global;
-    public WebEnvironment WebEnvironment { get; set; } = WebEnvironment.Production;
+    public ChannelChangeMode ChannelChangeMode { get; set; } = ChannelChangeMode.ForceSwitch;
     public string Locale { get; set; } = "nil";
     public bool ForceRobloxLanguage { get; set; } = false;
-    public RobloxTheme RobloxTheme { get; set; } = RobloxTheme.Default;
-    public bool EnableRobloxBackgroundApp { get; set; } = false;
 
     // FastFlags & Tweaks
     public bool UseFastFlagManager { get; set; } = true;
-    public bool UseDisableAppPatch { get; set; } = false;
+
+    // Experience Profiles, Mod Packs & Sound Packs (v2)
+    public List<ExperienceProfile> ExperienceProfiles { get; set; } = [];
+    public string? ActiveDefaultProfileId { get; set; }
+    public List<ModPackConfig> ModPacks { get; set; } = [];
+    public SoundPackPreset SelectedSoundPack { get; set; } = SoundPackPreset.Default;
+
+    // Compliant Gameplay Companion (v2)
+    public CompanionSettings Companion { get; set; } = new();
 
     // Matchmaking
     public bool EnableBetterMatchmaking { get; set; } = false;
@@ -63,6 +73,7 @@ public class Settings
     public bool FakeBorderlessFullscreen { get; set; } = false;
     public bool EnableActivityTracking { get; set; } = true;
     public bool UseDiscordRichPresence { get; set; } = true;
+    public string DiscordClientId { get; set; } = "1005469189907173486";
     public DiscordRPCStatusDisplay RichPresenceStatusDisplayType { get; set; } = DiscordRPCStatusDisplay.Name;
     public bool HideRPCButtons { get; set; } = true;
     public bool ShowAccountOnRichPresence { get; set; } = false;

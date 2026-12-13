@@ -1,4 +1,6 @@
 using System.Reflection;
+using BaBaBooeyStrap.App.Services;
+using BaBaBooeyStrap.App.ViewModels;
 using BaBaBooeyStrap.Bootstrapper.Deployment;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Models;
@@ -6,7 +8,7 @@ using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 using Xunit;
 
@@ -25,34 +27,36 @@ public sealed class AppUi_With_SystemTrayAndThemesTests : IClassFixture<MockRobl
     [Fact]
     public void T3_AppUi_SystemTray_MinimizeToTray_PreservesMainWindowStateAndKeepsProcessAlive()
     {
-        var vm = new MainWindowViewModel(new Settings { Theme = Theme.Dark });
-        using var tray = new NotifyIconWrapper();
+        using var sandbox = new TestSandboxPaths();
+        using var vm = new MainWindowViewModel(new Settings { ThemeMode = ThemeMode.Dark }, paths: sandbox);
+        using var tray = new NotifyIconWrapper(headlessMode: true);
         tray.Initialize();
 
         tray.MinimizeToTray();
 
         tray.IsWindowVisible.Should().BeFalse();
         tray.IsTrayActive.Should().BeTrue();
-        vm.CurrentTheme.Should().Be(Theme.Dark);
+        vm.WindowIntegrations.CurrentThemeMode.Should().Be(ThemeMode.Dark);
     }
 
     [Fact]
     public void T3_AppUi_SystemTray_RestoreFromTray_RestoresWindowVisibilityAndRefreshesAccounts()
     {
+        using var sandbox = new TestSandboxPaths();
         string dbPath = Path.Combine(_env.BaBaBooeyStrapPath, "t3_tray_accounts.dat");
         var store = new DpapiAccountStore(dbPath);
         store.Upsert(new RobloxAccount { UserId = 5566, Username = "TrayPlayer", Cookie = "test_cookie" });
 
-        var vm = new MainWindowViewModel(new Settings(), store);
-        using var tray = new NotifyIconWrapper();
+        using var vm = new MainWindowViewModel(new Settings(), accountStore: store, paths: sandbox);
+        using var tray = new NotifyIconWrapper(headlessMode: true);
         tray.Initialize();
         tray.MinimizeToTray();
 
         tray.RestoreWindow();
-        vm.ReloadAccounts();
+        vm.AccountManagement.ReloadAccounts();
 
         tray.IsWindowVisible.Should().BeTrue();
-        vm.Accounts.Should().ContainSingle(a => a.Username == "TrayPlayer");
+        vm.AccountManagement.Accounts.Should().ContainSingle(a => a.Username == "TrayPlayer");
     }
 
     [Fact]

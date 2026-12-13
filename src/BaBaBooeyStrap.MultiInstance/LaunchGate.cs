@@ -22,8 +22,20 @@ public sealed class LaunchGate : ILaunchGate
         VerifyLaunchReadiness(_controller, multiInstanceEnabled);
 
     /// <inheritdoc/>
+    public Task<LaunchGateResult> VerifyLaunchReadinessAsync(bool multiInstanceEnabled, CancellationToken ct = default) =>
+        VerifyLaunchReadinessAsync(_controller, multiInstanceEnabled, noHoldRequested: false, ct);
+
+    /// <inheritdoc/>
+    public Task<LaunchGateResult> VerifyLaunchReadinessAsync(bool multiInstanceEnabled, bool noHoldRequested, CancellationToken ct = default) =>
+        VerifyLaunchReadinessAsync(_controller, multiInstanceEnabled, noHoldRequested, ct);
+
+    /// <inheritdoc/>
     public bool EnsureMutexOwnership() =>
         EnsureMutexOwnership(_controller);
+
+    /// <inheritdoc/>
+    public Task<bool> EnsureMutexOwnershipAsync(CancellationToken ct = default) =>
+        EnsureMutexOwnershipAsync(_controller, ct);
 
     /// <inheritdoc/>
     public MultiInstanceStatus GetDiagnosticStatus() =>
@@ -80,6 +92,65 @@ public sealed class LaunchGate : ILaunchGate
     }
 
     /// <summary>
+    /// Asynchronously validates whether Roblox can be launched safely without blocking the caller thread.
+    /// When <paramref name="noHoldRequested"/> is true, releases any held mutex and allows launch cleanly.
+    /// </summary>
+    public static async Task<LaunchGateResult> VerifyLaunchReadinessAsync(
+        IMultiInstanceController? controller,
+        bool multiInstanceEnabled,
+        bool noHoldRequested = false,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (noHoldRequested)
+        {
+            MultiInstanceStatus status = controller != null
+                ? await controller.ApplyNoHoldAsync(ct).ConfigureAwait(false)
+                : new MultiInstanceStatus(false, false, false, Array.Empty<int>(), null);
+
+            return new LaunchGateResult(CanLaunch: true, WarningMessage: null, Status: status);
+        }
+
+        if (!multiInstanceEnabled)
+        {
+            return new LaunchGateResult(
+                CanLaunch: true,
+                WarningMessage: null,
+                Status: new MultiInstanceStatus(false, false, false, Array.Empty<int>(), null));
+        }
+
+        if (controller == null)
+        {
+            return new LaunchGateResult(
+                CanLaunch: false,
+                WarningMessage: "Multi-instance controller is not configured.",
+                Status: new MultiInstanceStatus(false, false, false, Array.Empty<int>(), "Controller is null"));
+        }
+
+        var current = controller.GetStatus();
+        if (current.OwnsMutex)
+        {
+            return new LaunchGateResult(CanLaunch: true, WarningMessage: null, Status: current);
+        }
+
+        if (current.WaitingForMutex)
+        {
+            var waitingMessage = BuildDiagnosticBlockedMessageStatic(current);
+            return new LaunchGateResult(CanLaunch: false, WarningMessage: waitingMessage, Status: current);
+        }
+
+        var newStatus = await controller.EnableAsync(ct).ConfigureAwait(false);
+        if (newStatus.OwnsMutex)
+        {
+            return new LaunchGateResult(CanLaunch: true, WarningMessage: null, Status: newStatus);
+        }
+
+        var message = BuildDiagnosticBlockedMessageStatic(newStatus);
+        return new LaunchGateResult(CanLaunch: false, WarningMessage: message, Status: newStatus);
+    }
+
+    /// <summary>
     /// Ensures that the controller owns the singleton mutex, attempting to enable it if not already owned.
     /// </summary>
     public static bool EnsureMutexOwnership(IMultiInstanceController? controller)
@@ -89,6 +160,22 @@ public sealed class LaunchGate : ILaunchGate
         if (!status.OwnsMutex)
         {
             status = controller.Enable();
+        }
+        return status.OwnsMutex;
+    }
+
+    /// <summary>
+    /// Asynchronously ensures that the controller owns the singleton mutex without blocking the caller thread.
+    /// </summary>
+    public static async Task<bool> EnsureMutexOwnershipAsync(IMultiInstanceController? controller, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(controller);
+        ct.ThrowIfCancellationRequested();
+
+        var status = controller.GetStatus();
+        if (!status.OwnsMutex)
+        {
+            status = await controller.EnableAsync(ct).ConfigureAwait(false);
         }
         return status.OwnsMutex;
     }

@@ -3,7 +3,7 @@ using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.MultiInstance.Abstractions;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Integrations.Discord;
 
 namespace BaBaBooeyStrap.Tests.Mocks;
 
@@ -14,7 +14,7 @@ public sealed class BaBaBooeyTestContext : IDisposable
     public MockHttpMessageHandler HttpHandler { get; }
     public HttpClient HttpClient { get; }
     public MockDiscordIpcServer DiscordServer { get; }
-    public DiscordRpcClient RpcClient { get; }
+    public DiscordRpcService RpcClient { get; }
     public PathProvider Paths { get; }
     public string DiscordPipeName { get; }
 
@@ -36,7 +36,7 @@ public sealed class BaBaBooeyTestContext : IDisposable
         // 4. Isolated Named Pipe IPC Server & Client
         DiscordPipeName = $"test-ipc-{Guid.NewGuid():N}";
         DiscordServer = new MockDiscordIpcServer(DiscordPipeName);
-        RpcClient = new DiscordRpcClient(DiscordPipeName);
+        RpcClient = new DiscordRpcService(new DiscordRpcOptions { PipeNameOverride = DiscordPipeName, AutoReconnect = false });
     }
 
     public WindowsMultiInstanceController CreateIsolatedController(Func<IReadOnlyList<int>>? processEnumerator = null)

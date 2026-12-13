@@ -1,15 +1,19 @@
 using System.Net;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Networking;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 using Xunit;
 
 namespace BaBaBooeyStrap.Tests.Tier3_CrossFeatureCombinations;
 
+[Trait("Tier", "Tier3")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F02")]
 public sealed class WebApiClient_With_AccountStoreTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -160,9 +164,46 @@ public sealed class WebApiClient_With_AccountStoreTests : IClassFixture<MockRobl
         string ticket = await authService.GenerateAuthTicketAsync(loadedAcc.Cookie);
 
         string uri = $"roblox-player:1+launchmode:play+gameinfo:{ticket}";
-        var router = new LaunchSettingsRouter(new[] { uri });
+        var launchSettings = new LaunchSettings(new[] { uri });
 
-        router.Settings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
-        router.Settings.RobloxLaunchArgs.Should().Contain("ticket_cli_launch_123");
+        launchSettings.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+        launchSettings.RobloxLaunchArgs.Should().Contain("ticket_cli_launch_123");
+    }
+
+    private sealed class MockFactory(MockHttpMessageHandler handler) : IAppHttpClientFactory
+    {
+        public HttpClient CreateClient(string name = AppHttpClientNames.Default) => handler.ToHttpClient();
+    }
+
+    [Fact]
+    public async Task T3_AppHttpClientFactory_With_DpapiAccountStoreAsync_AuthenticatesAndUpdatesLastLaunched()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var store = new DpapiAccountStore(sandbox.AccountsFile);
+        var account = new RobloxAccount
+        {
+            Id = Guid.NewGuid(),
+            UserId = 889900,
+            Username = "AsyncFactoryUser",
+            Cookie = ".ROBLOSECURITY=_async_factory_cookie_"
+        };
+        await store.UpsertAsync(account);
+
+        var httpHandler = new MockHttpMessageHandler()
+            .SetupAuthTicketWorkflow(account.Cookie, "csrf_async_1", "ticket_async_1");
+        var factory = new MockFactory(httpHandler);
+        using var authService = new RobloxAuthService(factory);
+
+        var loaded = (await store.LoadAllAsync()).Single();
+        string ticket = await authService.GenerateAuthTicketAsync(loaded.Cookie);
+        ticket.Should().Be("ticket_async_1");
+
+        var launchStamp = new DateTimeOffset(2026, 12, 6, 8, 0, 0, TimeSpan.Zero);
+        bool updated = await store.UpdateLastLaunchedAtAsync(loaded.Id, launchStamp);
+        updated.Should().BeTrue();
+
+        var reloaded = await store.GetByIdAsync(loaded.Id);
+        reloaded.Should().NotBeNull();
+        reloaded!.LastLaunchedAt.Should().Be(launchStamp);
     }
 }

@@ -4,6 +4,7 @@ using System.IO;
 using System.Text.Json;
 using System.Windows.Data;
 using BaBaBooeyStrap.App.Services;
+using BaBaBooeyStrap.Bootstrapper.FastFlags;
 using BaBaBooeyStrap.Core.FastFlags;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
@@ -17,6 +18,7 @@ public sealed class FastFlagEditorViewModel : ViewModelBase
     private string _searchText = string.Empty;
     private FastFlagType? _selectedTypeFilter;
     private string _statusMessage = string.Empty;
+    private Dictionary<string, object?> _baseline = new(StringComparer.OrdinalIgnoreCase);
 
     public FastFlagEditorViewModel() : this(null)
     {
@@ -232,17 +234,41 @@ public sealed class FastFlagEditorViewModel : ViewModelBase
 
     public string ExportJson()
     {
-        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var flag in _flags)
-        {
-            dict[flag.Name] = flag.Value;
-        }
-
-        return JsonSerializer.Serialize(dict, new JsonSerializerOptions
+        return JsonSerializer.Serialize(GetProposedValues(), new JsonSerializerOptions
         {
             WriteIndented = true,
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         });
+    }
+
+    private Dictionary<string, object?> GetProposedValues()
+    {
+        var proposed = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var flag in _flags)
+        {
+            if (!string.IsNullOrWhiteSpace(flag.Name))
+                proposed[flag.Name.Trim()] = FastFlagManager.Normalize(flag.Name.Trim(), flag.Value);
+        }
+        return proposed;
+    }
+
+    public sealed record ReviewRow(string Name, string Change, object? Before, object? After, string Safety);
+
+    public IReadOnlyList<ReviewRow> ReviewChanges()
+    {
+        var proposed = GetProposedValues();
+        var differences = FastFlagInspectorService.Compare(_baseline, proposed).ToDictionary(d => d.Key, StringComparer.OrdinalIgnoreCase);
+        var loc = LocalizationService.Instance;
+        return proposed.Keys.Union(_baseline.Keys, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(differences.ContainsKey).ThenBy(k => k, StringComparer.OrdinalIgnoreCase)
+            .Select(key =>
+            {
+                proposed.TryGetValue(key, out var value);
+                _baseline.TryGetValue(key, out var old);
+                var safety = proposed.ContainsKey(key) ? loc["Str_FlagReview_" + FastFlagInspectorService.Inspect(key, value).SafetyLevel] : "";
+                var change = differences.TryGetValue(key, out var diff) ? loc["Str_FlagReview_" + diff.Kind] : "";
+                return new ReviewRow(key, change, old, value, safety);
+            }).ToList();
     }
 
     public void LoadFromManager()
@@ -250,6 +276,7 @@ public sealed class FastFlagEditorViewModel : ViewModelBase
         if (_manager == null) return;
 
         _manager.Load();
+        _baseline = _manager.Flags.ToDictionary(p => p.Key, p => (object?)p.Value, StringComparer.OrdinalIgnoreCase);
         _flags.Clear();
         foreach (var kvp in _manager.Flags.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
         {

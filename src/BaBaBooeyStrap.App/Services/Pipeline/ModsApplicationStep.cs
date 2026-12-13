@@ -2,6 +2,8 @@ using System.IO;
 using System.Text;
 using BaBaBooeyStrap.Bootstrapper.Deployment;
 using BaBaBooeyStrap.Bootstrapper.Mods;
+using BaBaBooeyStrap.Bootstrapper.Profiles;
+using BaBaBooeyStrap.Bootstrapper.Settings;
 using BaBaBooeyStrap.Core;
 using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
@@ -33,7 +35,7 @@ public sealed class ModsApplicationStep : IBootstrapPipelineStep
         ct.ThrowIfCancellationRequested();
 
         string versionDir = context.TargetVersionDirectory;
-        if (string.IsNullOrWhiteSpace(versionDir) || !Directory.Exists(versionDir))
+        if (string.IsNullOrWhiteSpace(versionDir) || !Directory.Exists(versionDir) || context.DeferModsUntilLaunch)
         {
             return;
         }
@@ -44,6 +46,22 @@ public sealed class ModsApplicationStep : IBootstrapPipelineStep
         {
             var appSettings = context.AppSettings;
             string versionClientSettings = Path.Combine(versionDir, "ClientSettings", "ClientAppSettings.json");
+            string? packOverlay = null;
+            if (!context.IsStudio && !context.IsTestMode)
+            {
+                var profiles = new ExperienceProfileService(() => appSettings, versionClientSettings,
+                    new GlobalSettingsManager(_paths.RobloxGlobalSettings), _paths.Base);
+                await profiles.RecoverAsync(ct).ConfigureAwait(false);
+                packOverlay = Path.Combine(_paths.Base, "PackOverlay");
+                var packService = new ModPackService(Path.Combine(_paths.Base, "ModPacks"), packOverlay,
+                    () => context.ExperienceProfile?.PreferredSoundPack ?? appSettings.SelectedSoundPack);
+                IEnumerable<ModPackConfig> selected = appSettings.ModPacks;
+                if (context.ExperienceProfile?.EnabledModPackIds is { } ids)
+                {
+                    selected = ids.Select((id, i) => new ModPackConfig { Id = id, Priority = i });
+                }
+                await packService.ApplyOrderedPacksAsync(selected, context.ActiveRobloxPids, ct).ConfigureAwait(false);
+            }
             if (appSettings.UseFastFlagManager)
             {
                 string modClientSettings = _paths.GetClientSettingsPath();
@@ -149,13 +167,14 @@ public sealed class ModsApplicationStep : IBootstrapPipelineStep
                 RestorePackageFileAsync,
                 excludeClientSettings: true,
                 robloxDomain: appSettings.RobloxDomain,
-                ct: ct).ConfigureAwait(false);
+                ct: ct, packOverlayFolder: packOverlay).ConfigureAwait(false);
 
             if (modResult.Success)
             {
                 _robloxStateManager.Prop.ModManifest = modResult.ManifestedFiles.ToList();
                 _robloxStateManager.Save();
             }
+            else throw new IOException(modResult.ErrorMessage ?? "Failed to apply modifications.");
         }
         catch (OperationCanceledException)
         {
@@ -164,6 +183,8 @@ public sealed class ModsApplicationStep : IBootstrapPipelineStep
         catch (Exception ex)
         {
             _logger.Warn("ModsApplicationStep", $"Mod/FastFlag application error: {ex.Message}");
+            context.FailureReason = ex.Message;
+            context.FailureException = ex;
         }
     }
 

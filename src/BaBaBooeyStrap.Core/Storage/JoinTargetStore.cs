@@ -30,12 +30,29 @@ public sealed class JoinTargetStore : IJoinTargetStore
         return LoadAllUnlocked(out _);
     }
 
+    public async Task<IReadOnlyList<SavedJoinTarget>> LoadAllAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+        var (targets, _) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+        return targets;
+    }
+
     public void SaveAll(IEnumerable<SavedJoinTarget> targets)
     {
         ArgumentNullException.ThrowIfNull(targets);
 
         using var _ = CrossProcessFileLock.Acquire(FilePath);
         SaveAllUnlocked(targets.ToList());
+    }
+
+    public async Task SaveAllAsync(IEnumerable<SavedJoinTarget> targets, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        ct.ThrowIfCancellationRequested();
+
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+        await SaveAllUnlockedAsync(targets.ToList(), ct).ConfigureAwait(false);
     }
 
     public void Upsert(SavedJoinTarget target)
@@ -50,17 +67,26 @@ public sealed class JoinTargetStore : IJoinTargetStore
                 $"Refusing to modify join targets store because '{FilePath}' failed to load: {LastLoadError}");
         }
 
-        var index = list.FindIndex(t => t.Id == target.Id);
-        if (index >= 0)
+        ApplyUpsert(list, target);
+        SaveAllUnlocked(list);
+    }
+
+    public async Task UpsertAsync(SavedJoinTarget target, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ct.ThrowIfCancellationRequested();
+
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+        var (loaded, hadCorruptError) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+        if (hadCorruptError)
         {
-            list[index] = target;
-        }
-        else
-        {
-            list.Add(target);
+            throw new InvalidOperationException(
+                $"Refusing to modify join targets store because '{FilePath}' failed to load: {LastLoadError}");
         }
 
-        SaveAllUnlocked(list);
+        var list = loaded.ToList();
+        ApplyUpsert(list, target);
+        await SaveAllUnlockedAsync(list, ct).ConfigureAwait(false);
     }
 
     public bool Delete(Guid id)
@@ -80,6 +106,41 @@ public sealed class JoinTargetStore : IJoinTargetStore
         }
 
         return removed;
+    }
+
+    public async Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        await using var fileLock = await CrossProcessFileLock.AcquireAsync(FilePath, ct: ct).ConfigureAwait(false);
+        var (loaded, hadCorruptError) = await LoadAllUnlockedAsync(ct).ConfigureAwait(false);
+        if (hadCorruptError)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to delete from join targets store because '{FilePath}' failed to load: {LastLoadError}");
+        }
+
+        var list = loaded.ToList();
+        var removed = list.RemoveAll(t => t.Id == id) > 0;
+        if (removed)
+        {
+            await SaveAllUnlockedAsync(list, ct).ConfigureAwait(false);
+        }
+
+        return removed;
+    }
+
+    private static void ApplyUpsert(List<SavedJoinTarget> list, SavedJoinTarget target)
+    {
+        var index = list.FindIndex(t => t.Id == target.Id);
+        if (index >= 0)
+        {
+            list[index] = target;
+        }
+        else
+        {
+            list.Add(target);
+        }
     }
 
     private IReadOnlyList<SavedJoinTarget> LoadAllUnlocked(out bool hadCorruptError)
@@ -105,10 +166,47 @@ public sealed class JoinTargetStore : IJoinTargetStore
             catch (IOException) when (retries > 0)
             {
                 retries--;
-                Thread.Sleep(15);
+                CrossProcessFileLock.WaitSync(15 + Random.Shared.Next(0, 10));
             }
         }
 
+        return DeserializeTargets(json, out hadCorruptError);
+    }
+
+    private async Task<(IReadOnlyList<SavedJoinTarget> Targets, bool HadCorruptError)> LoadAllUnlockedAsync(CancellationToken ct)
+    {
+        if (!File.Exists(FilePath))
+        {
+            return ([], false);
+        }
+
+        string json;
+        int retries = 10;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (!File.Exists(FilePath)) return ([], false);
+                await using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous);
+                using var reader = new StreamReader(stream);
+                json = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                break;
+            }
+            catch (IOException) when (retries > 0)
+            {
+                retries--;
+                await Task.Delay(15 + Random.Shared.Next(0, 10), ct).ConfigureAwait(false);
+            }
+        }
+
+        var targets = DeserializeTargets(json, out bool hadCorruptError);
+        return (targets, hadCorruptError);
+    }
+
+    private IReadOnlyList<SavedJoinTarget> DeserializeTargets(string json, out bool hadCorruptError)
+    {
+        hadCorruptError = false;
         if (string.IsNullOrWhiteSpace(json))
         {
             return [];
@@ -136,6 +234,15 @@ public sealed class JoinTargetStore : IJoinTargetStore
     {
         var json = JsonSerializer.Serialize(list, JsonOptions);
         CrossProcessFileLock.AtomicWrite(FilePath, tempPath => File.WriteAllText(tempPath, json));
+    }
+
+    private async Task SaveAllUnlockedAsync(List<SavedJoinTarget> list, CancellationToken ct)
+    {
+        var json = JsonSerializer.Serialize(list, JsonOptions);
+        await CrossProcessFileLock.AtomicWriteAsync(
+            FilePath,
+            (tempPath, innerCt) => File.WriteAllTextAsync(tempPath, json, innerCt),
+            ct: ct).ConfigureAwait(false);
     }
 
     private static string? BackupCorruptedFile(string filePath)

@@ -29,4 +29,9 @@ public interface IActivityWatcher : IDisposable
     bool IsWatching { get; }
     void StartWatching(string logDirectoryOrFilePath);
     void StopWatching();
+    Task StopWatchingAsync()
+    {
+        StopWatching();
+        return Task.CompletedTask;
+    }
 }

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.Core;
@@ -9,11 +10,11 @@ using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Roblox;
 using Microsoft.Web.WebView2.Core;
-using Wpf.Ui.Controls;
+using FontFamily = System.Windows.Media.FontFamily;
 
 namespace BaBaBooeyStrap.App.Views.Dialogs;
 
-public partial class AddAccountDialog : FluentWindow
+public partial class AddAccountDialog : Window
 {
     private const string RobloxLoginUrl = "https://www.roblox.com/login";
     private const string RobloxRootUrl = "https://www.roblox.com";
@@ -37,12 +38,13 @@ public partial class AddAccountDialog : FluentWindow
         _isUpdateMode = !string.IsNullOrWhiteSpace(existingUsername);
 
         InitializeComponent();
+        ApplySkinTokens();
 
         if (_isUpdateMode)
         {
             string updateTitle = LocalizationService.Instance.Format("Str_AddAccount_UpdateTitleFormat", existingUsername!);
             Title = updateTitle;
-            DialogTitleBar.Title = updateTitle;
+            HeaderTitleText.Text = updateTitle;
             LoginTabControl.SelectedItem = WebLoginTab;
             StatusText.Text = LocalizationService.Instance.GetString("Str_AddAccount_WebInitialStatus");
         }
@@ -57,8 +59,69 @@ public partial class AddAccountDialog : FluentWindow
             NotesBox.Text = existingNotes;
         }
 
+        SourceInitialized += (_, _) =>
+        {
+            var tokens = UiSkinVisualTokens.ResolveCurrent();
+            UiSkinVisualTokens.ApplyWindowFrameChrome(this, tokens.Skin, tokens.Palette, tokens.IsLight);
+        };
         Loaded += OnLoaded;
         Closed += OnClosed;
+    }
+
+    private void ApplySkinTokens()
+    {
+        var tokens = UiSkinVisualTokens.ResolveCurrent();
+        double r = Math.Max(4, tokens.CornerRadius * 0.5);
+
+        Background = tokens.CanvasBrush;
+        Foreground = tokens.TextPrimaryBrush;
+        RootHostBorder.Background = tokens.CanvasBrush;
+        RootHostBorder.BorderBrush = tokens.BorderBrush;
+        RootHostBorder.BorderThickness = new Thickness(tokens.BorderThickness);
+
+        HeaderBorder.Background = UiSkinVisualTokens.FreezeAlpha(tokens.SurfaceColor, 240);
+        HeaderBorder.BorderBrush = tokens.BorderBrush;
+
+        FooterBorder.Background = UiSkinVisualTokens.FreezeAlpha(tokens.SurfaceColor, 235);
+        FooterBorder.BorderBrush = tokens.BorderBrush;
+
+        var displayFont = new FontFamily(tokens.DisplayFontFamily);
+        HeaderTitleText.FontFamily = displayFont;
+        HeaderTitleText.Foreground = tokens.TextPrimaryBrush;
+        CloseIconButton.Foreground = tokens.TextMutedBrush;
+
+        WebFrameBorder.CornerRadius = new CornerRadius(r);
+        WebFrameBorder.BorderBrush = tokens.BorderBrush;
+        WebViewFallbackPanel.Background = tokens.SurfaceBrush;
+        WebLoadingText.Foreground = tokens.TextMutedBrush;
+        WebViewMissingTitleText.Foreground = tokens.TextPrimaryBrush;
+        WebViewFallbackDetailText.Foreground = tokens.TextMutedBrush;
+
+        CookieLabelText.Foreground = tokens.TextPrimaryBrush;
+        CookieHintText.Foreground = tokens.TextMutedBrush;
+        NotesLabelText.Foreground = tokens.TextPrimaryBrush;
+        StatusText.Foreground = tokens.TextMutedBrush;
+
+        VerifyAddButton.Background = tokens.AccentBrush;
+        VerifyAddButton.Foreground = tokens.InkBrush;
+        SwitchManualBtn.Background = tokens.AccentBrush;
+        SwitchManualBtn.Foreground = tokens.InkBrush;
+
+        var secBg = UiSkinVisualTokens.FreezeAlpha(tokens.TextPrimaryColor, 18);
+        CancelBtn.Background = secBg;
+        CancelBtn.BorderBrush = tokens.BorderBrush;
+        CancelBtn.Foreground = tokens.TextPrimaryBrush;
+        DownloadWebViewBtn.Background = secBg;
+        DownloadWebViewBtn.BorderBrush = tokens.BorderBrush;
+        DownloadWebViewBtn.Foreground = tokens.TextPrimaryBrush;
+    }
+
+    private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ButtonState == MouseButtonState.Pressed)
+        {
+            try { DragMove(); } catch { }
+        }
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)

@@ -1,14 +1,24 @@
 using System.Text;
+using BaBaBooeyStrap.App.Services.Pipeline;
 using BaBaBooeyStrap.Bootstrapper.FastFlags;
 using BaBaBooeyStrap.Bootstrapper.Mods;
 using BaBaBooeyStrap.Bootstrapper.Mods.Presets;
+using BaBaBooeyStrap.Core.FastFlags;
+using BaBaBooeyStrap.Core.Logging;
+using BaBaBooeyStrap.Core.Models;
+using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
 using Xunit;
 
 namespace BaBaBooeyStrap.Tests.Tier3_CrossFeatureCombinations;
 
+[Trait("Tier", "Tier3")]
+[Trait("Requirement", "R1")]
+[Trait("Feature", "F07")]
+[Trait("Feature", "F08")]
 public sealed class FastFlags_With_ModsOverlayTests : IClassFixture<MockRobloxEnvironment>
 {
     private readonly MockRobloxEnvironment _env;
@@ -41,8 +51,10 @@ public sealed class FastFlags_With_ModsOverlayTests : IClassFixture<MockRobloxEn
         File.Exists(targetFfPath).Should().BeTrue();
 
         string jsonContent = File.ReadAllText(targetFfPath);
-        jsonContent.Should().Contain("\"FIntDebugForceMSAASamples\": \"4\"");
-        jsonContent.Should().Contain("\"FFlagDebugGraphicsPreferD3D11\": \"True\"");
+        using var doc = JsonDocument.Parse(jsonContent);
+        doc.RootElement.GetProperty("FIntDebugForceMSAASamples").GetInt32().Should().Be(4);
+        doc.RootElement.GetProperty("FFlagDebugGraphicsPreferD3D11").ValueKind.Should().Be(JsonValueKind.True);
+        doc.RootElement.GetProperty("FFlagDebugGraphicsPreferD3D11").GetBoolean().Should().BeTrue();
 
         manifest.Should().Contain("ClientSettings/ClientAppSettings.json");
         File.Exists(Path.Combine(versionDir, "content", "textures", "custom_logo.png")).Should().BeTrue();
@@ -102,26 +114,61 @@ public sealed class FastFlags_With_ModsOverlayTests : IClassFixture<MockRobloxEn
     }
 
     [Fact]
-    public void T3_FastFlags_ModsOverlay_EditorExport_FeedsDirectlyIntoModificationsFolder()
+    public async Task T3_FastFlags_ModsOverlay_EditorExport_FeedsDirectlyIntoModificationsFolder()
     {
-        string versionDir = _env.CreateDummyRobloxInstallation("version-t3-editor");
-        var editorVm = new FastFlagEditorViewModel();
+        using var sandbox = new TestSandboxPaths();
+        string versionDir = sandbox.GetVersionDirectory("version-t3-editor");
+        Directory.CreateDirectory(versionDir);
 
-        editorVm.AddFlag("DFIntTaskSchedulerTargetFps", "165");
-        editorVm.AddFlag("FFlagEnableNewPhysicsSolver", "True");
+        string modFlagsPath = sandbox.GetClientSettingsPath();
+        var manager = new FastFlagManager(modFlagsPath);
+        manager.SetFlag("DFIntTaskSchedulerTargetFps", "165");
+        manager.SetFlag("FFlagDebugGraphicsPreferD3D11", "True");
+        manager.Save();
 
-        string exportedJson = editorVm.ExportJson();
-        string targetJson = Path.Combine(_env.ModificationsPath, "ClientSettings", "ClientAppSettings.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(targetJson)!);
-        File.WriteAllText(targetJson, exportedJson, Encoding.UTF8);
+        var inspector = new FastFlagInspectorService(manager, sandbox.SavedFlagProfiles);
+        inspector.InspectFlag("DFIntTaskSchedulerTargetFps", manager.GetFlag("DFIntTaskSchedulerTargetFps"))
+            .SafetyLevel.Should().Be(FastFlagSafetyLevel.DeprecatedOrIgnored);
+        inspector.InspectFlag("FFlagDebugGraphicsPreferD3D11", manager.GetFlag("FFlagDebugGraphicsPreferD3D11"))
+            .SafetyLevel.Should().Be(FastFlagSafetyLevel.AllowlistSafe);
 
-        ModOverlayEngine.ApplyModifications(_env.ModificationsPath, versionDir);
+        string exportedJson = manager.ExportJson();
+        using (var exportedDoc = JsonDocument.Parse(exportedJson))
+        {
+            exportedDoc.RootElement.GetProperty("DFIntTaskSchedulerTargetFps").GetInt64().Should().Be(165L);
+            exportedDoc.RootElement.GetProperty("FFlagDebugGraphicsPreferD3D11").ValueKind.Should().Be(JsonValueKind.True);
+        }
 
-        var reloadedFfm = new FastFlagManager(Path.Combine(versionDir, "ClientSettings", "ClientAppSettings.json"));
+        // Stage a mod pack + run ModsApplicationStep
+        string packAsset = Path.Combine(sandbox.Base, "ModPacks", "pack-ui", "content", "textures", "ui.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(packAsset)!);
+        await File.WriteAllBytesAsync(packAsset, [1, 3, 5, 7]);
+
+        var appSettings = new Settings
+        {
+            UseFastFlagManager = true,
+            ModPacks = [new ModPackConfig { Id = "pack-ui", Priority = 0, Enabled = true }]
+        };
+        var robloxStateMgr = new JsonManager<RobloxState>(sandbox.RobloxStateFile);
+        var step = new ModsApplicationStep(sandbox, robloxStateMgr, Logger.Current);
+        var ctx = new BootstrapPipelineContext(new LaunchSettings(), appSettings, isStudio: false)
+        {
+            TargetVersionDirectory = versionDir
+        };
+
+        await step.ExecuteAsync(ctx);
+        ctx.FailureReason.Should().BeNull();
+
+        string deployedFlagsPath = sandbox.GetClientSettingsPath("version-t3-editor");
+        File.Exists(deployedFlagsPath).Should().BeTrue();
+        var reloadedFfm = new FastFlagManager(deployedFlagsPath);
         reloadedFfm.Load();
+        reloadedFfm.Flags["DFIntTaskSchedulerTargetFps"].Should().Be(165L);
+        reloadedFfm.Flags["FFlagDebugGraphicsPreferD3D11"].Should().Be(true);
 
-        reloadedFfm.Flags["DFIntTaskSchedulerTargetFps"].ToString().Should().Be("165");
-        reloadedFfm.Flags["FFlagEnableNewPhysicsSolver"].ToString().Should().Be("True");
+        File.Exists(Path.Combine(versionDir, "content", "textures", "ui.png")).Should().BeTrue();
+        robloxStateMgr.Prop.ModManifest.Should().Contain("content/textures/ui.png");
+        robloxStateMgr.Prop.ModManifest.Should().NotContain("ClientSettings/ClientAppSettings.json");
     }
 
     [Fact]

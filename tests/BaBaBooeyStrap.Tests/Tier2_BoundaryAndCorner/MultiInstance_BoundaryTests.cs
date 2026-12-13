@@ -1,9 +1,11 @@
 using System.Diagnostics;
+using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.Core.Interop;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.Tests.Mocks;
-using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Engines;
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 
 namespace BaBaBooeyStrap.Tests.Tier2_BoundaryAndCorner;
 
@@ -237,9 +239,9 @@ public sealed class MultiInstance_BoundaryTests
     {
         // Arrange: Create and immediately destroy window
         nint testHwnd;
-        using (var window = new NativeTestWindow("TempProbeWindow", visible: true))
+        using (var window = new E2eNativeTestWindow("TempProbeWindow", visible: true))
         {
-            testHwnd = window.Handle;
+            testHwnd = window.Hwnd;
         }
 
         // Act: Query visibility of destroyed HWND
@@ -406,7 +408,7 @@ public sealed class MultiInstance_BoundaryTests
     public void F25_Tray_RapidMinimizeRestoreCycles_MaintainsWindowVisibilityState()
     {
         // Arrange
-        using var tray = new NotifyIconWrapper();
+        using var tray = new NotifyIconWrapper(headlessMode: true);
         tray.Initialize();
 
         // Act: 20 rapid minimize / restore cycles
@@ -427,12 +429,11 @@ public sealed class MultiInstance_BoundaryTests
     public void F25_Tray_ExplorerCrashAndTaskbarRestart_RecreatesTrayIcon()
     {
         // Arrange
-        using var tray = new NotifyIconWrapper();
+        using var tray = new NotifyIconWrapper(headlessMode: true);
         tray.Initialize();
 
         // Act: Simulate taskbar restart
-        tray.Dispose();
-        tray.Initialize();
+        tray.RecreateOnTaskbarCreated();
 
         // Assert
         tray.IsTrayActive.Should().BeTrue();
@@ -442,10 +443,11 @@ public sealed class MultiInstance_BoundaryTests
     public void F25_Tray_ContextMenuInvokedWhileRobloxExiting_DoesNotDeadlock()
     {
         // Arrange
-        using var tray = new NotifyIconWrapper();
+        using var tray = new NotifyIconWrapper(headlessMode: true);
 
         // Act & Assert
-        tray.ContextMenuActions.Count.Should().Be(3);
+        tray.ContextMenuActions.Count.Should().BeGreaterThanOrEqualTo(3);
+        tray.ContextMenuActions.Should().Contain(new[] { "Settings", "Launch Roblox", "Exit" });
     }
 
     [Fact]

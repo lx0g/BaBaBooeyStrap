@@ -2,6 +2,7 @@ using System.Diagnostics;
 using BaBaBooeyStrap.Core.Logging;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Networking;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
 using Microsoft.Win32;
@@ -34,6 +35,24 @@ public class RobloxLauncher : IRobloxLauncher, IDisposable
         _logger = logger ?? Logger.Current;
         _processStarter = processStarter ?? Process.Start;
         _preLaunchHook = preLaunchHook;
+    }
+
+    public RobloxLauncher(
+        IPaths? paths,
+        IAppHttpClientFactory httpClientFactory,
+        IJsonManager<RobloxState>? robloxStateManager = null,
+        ILogger? logger = null,
+        Func<ProcessStartInfo, Process?>? processStarter = null,
+        Func<LaunchSettings, CancellationToken, Task>? preLaunchHook = null)
+        : this(
+            paths,
+            new RobloxAuthService(httpClientFactory),
+            robloxStateManager,
+            logger,
+            processStarter,
+            preLaunchHook)
+    {
+        _ownsAuthService = true;
     }
 
     public virtual async Task<LaunchResult> LaunchPlayerAsync(LaunchSettings settings, CancellationToken ct = default)

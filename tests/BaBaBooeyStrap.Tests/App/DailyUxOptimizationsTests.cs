@@ -65,9 +65,9 @@ public sealed class DailyUxOptimizationsTests : IDisposable
 
         var settings = new Settings
         {
-            Theme = Theme.Dark,
+            ThemeMode = ThemeMode.Dark,
             Language = AppLanguage.TraditionalChinese,
-            CheckAppUpdates = false,
+            CheckForAppUpdates = false,
             RunOnStartup = true,
             BootstrapperTitle = "CustomStrap"
         };
@@ -109,7 +109,7 @@ public sealed class DailyUxOptimizationsTests : IDisposable
         var imported = ProfileTransferService.ImportFromFile(exportPath);
         imported.SchemaVersion.Should().Be(ProfileBundle.CurrentSchemaVersion);
         imported.AppVersion.Should().Be("1.2.3");
-        imported.Settings.Theme.Should().Be(Theme.Dark);
+        imported.Settings.ThemeMode.Should().Be(ThemeMode.Dark);
         imported.Settings.Language.Should().Be(AppLanguage.TraditionalChinese);
         imported.Settings.BootstrapperTitle.Should().Be("CustomStrap");
         imported.Settings.RunOnStartup.Should().BeTrue();
@@ -132,7 +132,7 @@ public sealed class DailyUxOptimizationsTests : IDisposable
 
         ProfileTransferService.ApplyImportedProfile(imported, dstSettings, dstFlagMgr, dstTargetStore, replaceSavedTargets: false);
 
-        dstSettings.Theme.Should().Be(Theme.Dark);
+        dstSettings.ThemeMode.Should().Be(ThemeMode.Dark);
         dstSettings.CustomIntegrations.Should().BeEmpty();
         dstFlagMgr.GetFlag("OldFlagToRemove").Should().BeNull();
         dstFlagMgr.GetFlag("FFlagTestBool")?.ToString().Should().Be("True");
@@ -446,15 +446,14 @@ public sealed class DailyUxOptimizationsTests : IDisposable
         vm.HasUnsavedChanges.Should().BeFalse();
 
         // Persisted settings props MUST trigger dirty state
-        vm.LaunchSettings.CheckAppUpdates = false;
+        vm.LaunchSettings.CheckForAppUpdates = false;
         vm.HasUnsavedChanges.Should().BeTrue();
 
         // Reset Channel defaults
         vm.LaunchSettings.Channel = "zflag";
         vm.LaunchSettings.RobloxDomain = "custom.example.com";
         vm.LaunchSettings.Locale = "ja-jp";
-        vm.LaunchSettings.SelectedWebEnvironment = WebEnvironment.Staging;
-        vm.LaunchSettings.SelectedDistributorType = DistributorType.VNGGames;
+        vm.LaunchSettings.SelectedChannelChangeMode = ChannelChangeMode.Ignore;
         vm.LaunchSettings.ForceRobloxLanguage = true;
 
         vm.LaunchSettings.ResetChannelDefaults();
@@ -462,8 +461,7 @@ public sealed class DailyUxOptimizationsTests : IDisposable
         vm.LaunchSettings.Channel.Should().Be("production");
         vm.LaunchSettings.RobloxDomain.Should().Be("roblox.com");
         vm.LaunchSettings.Locale.Should().Be("nil");
-        vm.LaunchSettings.SelectedWebEnvironment.Should().Be(WebEnvironment.Production);
-        vm.LaunchSettings.SelectedDistributorType.Should().Be(DistributorType.Global);
+        vm.LaunchSettings.SelectedChannelChangeMode.Should().Be(ChannelChangeMode.ForceSwitch);
         vm.LaunchSettings.ForceRobloxLanguage.Should().BeFalse();
 
         // CustomIntegrations add/update/remove

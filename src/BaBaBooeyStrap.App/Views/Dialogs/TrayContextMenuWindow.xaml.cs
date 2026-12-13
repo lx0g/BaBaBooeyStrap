@@ -39,6 +39,7 @@ public partial class TrayContextMenuWindow : Window
 
             HeaderBorder.Background = palette.HeaderBackground;
             HeaderBorder.BorderBrush = palette.SeparatorBrush;
+            HeaderBorder.CornerRadius = new CornerRadius(Math.Max(0, palette.CornerRadius - 1), Math.Max(0, palette.CornerRadius - 1), 0, 0);
             AppTitleText.Text = snapshot.AppTitle;
             AppTitleText.Foreground = palette.TextPrimary;
             VersionPill.Background = palette.VersionPillBackground;

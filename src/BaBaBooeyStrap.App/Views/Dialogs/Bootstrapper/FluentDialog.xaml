@@ -1,46 +1,81 @@
-<ui:FluentWindow x:Class="BaBaBooeyStrap.App.Views.Dialogs.Bootstrapper.FluentDialog"
-                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-                 xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
-                 Title="{Binding Title}"
-                 Width="480"
-                 Height="210"
-                 Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                 WindowStartupLocation="CenterScreen"
-                 ResizeMode="NoResize"
-                 ExtendsContentIntoTitleBar="True"
-                 WindowBackdropType="Mica">
-    <Grid Margin="24">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+<Window x:Class="BaBaBooeyStrap.App.Views.Dialogs.Bootstrapper.FluentDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="{Binding Title}"
+        Width="500"
+        Height="230"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="NoResize"
+        ShowInTaskbar="True">
+    <Border x:Name="RootShell"
+            Margin="12"
+            CornerRadius="16"
+            Background="#F411131D"
+            BorderBrush="#3DFFFFFF"
+            BorderThickness="1"
+            RenderTransformOrigin="0.5,0.5">
+        <Border.RenderTransform>
+            <ScaleTransform x:Name="RootScale" ScaleX="1" ScaleY="1"/>
+        </Border.RenderTransform>
+        <Border.Effect>
+            <DropShadowEffect x:Name="RootShadow" BlurRadius="24" ShadowDepth="6" Opacity="0.48" Color="#000000"/>
+        </Border.Effect>
+        <Grid>
+            <Border x:Name="TopAccentBar" Height="3" VerticalAlignment="Top" CornerRadius="16,16,0,0" Background="#FF8B5CF6"/>
+            <Grid Margin="24,20,24,18">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4,0,16">
-            <Image Source="{Binding IconSource}" Width="36" Height="36" Margin="0,0,14,0"/>
-            <StackPanel VerticalAlignment="Center">
-                <TextBlock Text="{Binding Title}" FontSize="18" FontWeight="SemiBold"/>
-                <TextBlock Text="{Binding Message}" FontSize="13" Opacity="0.82" TextTrimming="CharacterEllipsis" MaxWidth="360"/>
-            </StackPanel>
-        </StackPanel>
+                <Grid Grid.Row="0" Margin="0,2,0,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="IconBadge" Width="44" Height="44" CornerRadius="12" Padding="6" Margin="0,0,14,0"
+                            Background="#1FFFFFFF" BorderBrush="#33FFFFFF" BorderThickness="1">
+                        <Image Source="{Binding IconSource}" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock x:Name="SkinBadgeText" Text="BABABOOEYSTRAP // 2.0" FontSize="10" FontWeight="Bold" Opacity="0.72" Visibility="Collapsed"/>
+                        <TextBlock x:Name="TitleText" Text="{Binding Title}" FontSize="18" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="MessageText" Text="{Binding Message}" FontSize="12.5" Opacity="0.82" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Grid>
 
-        <StackPanel Grid.Row="1" VerticalAlignment="Center">
-            <ProgressBar Value="{Binding ProgressValue}"
-                         Maximum="{Binding ProgressMaximum}"
-                         IsIndeterminate="{Binding IsIndeterminate}"
-                         Height="8"
-                         Margin="0,0,0,8"/>
-            <TextBlock Text="{Binding PackageProgressText}" FontSize="12" Opacity="0.7"/>
-        </StackPanel>
+                <StackPanel Grid.Row="1" VerticalAlignment="Center">
+                    <ProgressBar x:Name="SplashProgressBar"
+                                 Value="{Binding ProgressValue}"
+                                 Maximum="{Binding ProgressMaximum}"
+                                 IsIndeterminate="{Binding IsIndeterminate}"
+                                 Height="7"
+                                 Foreground="#FF8B5CF6"
+                                 Background="#24FFFFFF"
+                                 BorderThickness="0"
+                                 Margin="0,0,0,8"/>
+                    <TextBlock x:Name="PackageText" Text="{Binding PackageProgressText}" FontSize="11.5" Opacity="0.72" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
 
-        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
-            <ui:Button Content="{DynamicResource Str_Bootstrapper_Cancel}"
-                       Command="{Binding CancelCommand}"
-                       IsEnabled="{Binding CancelEnabled}"
-                       Appearance="Secondary"
-                       MinWidth="90"/>
-        </StackPanel>
-    </Grid>
-</ui:FluentWindow>
+                <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+                    <Button x:Name="CancelButton"
+                            Content="{DynamicResource Str_Bootstrapper_Cancel}"
+                            Command="{Binding CancelCommand}"
+                            IsEnabled="{Binding CancelEnabled}"
+                            MinWidth="92"
+                            Padding="14,7"
+                            Cursor="Hand"
+                            Background="#1EFFFFFF"
+                            BorderBrush="#38FFFFFF"
+                            BorderThickness="1"
+                            Foreground="White"/>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

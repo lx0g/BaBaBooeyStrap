@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Net;
 using System.Runtime.ExceptionServices;
 using System.Security;
-using System.Security.Cryptography;
 using BaBaBooeyStrap.Bootstrapper.Deployment.Abstractions;
 using BaBaBooeyStrap.Bootstrapper.Deployment.Models;
 
@@ -43,7 +42,7 @@ public class PackageDownloader : IPackageDownloader
             ct);
     }
 
-    public async Task<IReadOnlyList<string>> DownloadPackagesAsync(
+    public Task<IReadOnlyList<string>> DownloadPackagesAsync(
         HttpClient client,
         string cdnBaseUrl,
         string versionGuid,
@@ -54,9 +53,33 @@ public class PackageDownloader : IPackageDownloader
         string channel,
         CancellationToken ct = default)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(cdnBaseUrl);
+        return DownloadPackagesWithFallbackAsync(
+            client,
+            [cdnBaseUrl],
+            versionGuid,
+            packages,
+            destinationFolder,
+            progress,
+            maxDegreeOfParallelism,
+            channel,
+            ct);
+    }
+
+    public async Task<IReadOnlyList<string>> DownloadPackagesWithFallbackAsync(
+        HttpClient client,
+        IReadOnlyList<string> cdnBaseUrls,
+        string versionGuid,
+        IEnumerable<PackageRecord> packages,
+        string destinationFolder,
+        IProgress<PackageDownloadProgress>? progress = null,
+        int maxDegreeOfParallelism = 5,
+        string channel = "production",
+        CancellationToken ct = default)
+    {
         ct.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(client);
-        ArgumentException.ThrowIfNullOrWhiteSpace(cdnBaseUrl);
+        ArgumentNullException.ThrowIfNull(cdnBaseUrls);
         ArgumentException.ThrowIfNullOrWhiteSpace(versionGuid);
         ArgumentNullException.ThrowIfNull(packages);
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationFolder);
@@ -66,10 +89,38 @@ public class PackageDownloader : IPackageDownloader
             throw new ArgumentOutOfRangeException(nameof(maxDegreeOfParallelism), "Concurrency must be at least 1.");
         }
 
-        if (!Uri.TryCreate(cdnBaseUrl.Trim(), UriKind.Absolute, out var cdnUri) ||
-            !string.Equals(cdnUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        var effectiveBaseUrls = new List<string>();
+        foreach (string rawCdn in cdnBaseUrls)
         {
-            throw new InvalidOperationException($"CDN base URL must use HTTPS: '{cdnBaseUrl}'.");
+            if (string.IsNullOrWhiteSpace(rawCdn))
+            {
+                continue;
+            }
+
+            if (!Uri.TryCreate(rawCdn.Trim(), UriKind.Absolute, out var cdnUri) ||
+                !string.Equals(cdnUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"CDN base URL must use HTTPS: '{rawCdn}'.");
+            }
+
+            string trimmedCdn = rawCdn.Trim().TrimEnd('/');
+            string effectiveBaseUrl =
+                !string.IsNullOrWhiteSpace(channel) &&
+                !string.Equals(channel.Trim(), "production", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(channel.Trim(), "live", StringComparison.OrdinalIgnoreCase) &&
+                !trimmedCdn.Contains("/channel/", StringComparison.OrdinalIgnoreCase)
+                    ? $"{trimmedCdn}/channel/{Uri.EscapeDataString(channel.Trim().ToLowerInvariant())}"
+                    : trimmedCdn;
+
+            if (!effectiveBaseUrls.Contains(effectiveBaseUrl, StringComparer.OrdinalIgnoreCase))
+            {
+                effectiveBaseUrls.Add(effectiveBaseUrl);
+            }
+        }
+
+        if (effectiveBaseUrls.Count == 0)
+        {
+            throw new ArgumentException("At least one valid HTTPS CDN base URL is required.", nameof(cdnBaseUrls));
         }
 
         string cleanGuid = versionGuid.Trim();
@@ -117,15 +168,6 @@ public class PackageDownloader : IPackageDownloader
             CheckAvailableDiskSpace(fullDestFolder, totalBytes);
         }
 
-        string trimmedCdn = cdnBaseUrl.Trim().TrimEnd('/');
-        string effectiveBaseUrl =
-            !string.IsNullOrWhiteSpace(channel) &&
-            !string.Equals(channel.Trim(), "production", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(channel.Trim(), "live", StringComparison.OrdinalIgnoreCase) &&
-            !trimmedCdn.Contains("/channel/", StringComparison.OrdinalIgnoreCase)
-                ? $"{trimmedCdn}/channel/{Uri.EscapeDataString(channel.Trim().ToLowerInvariant())}"
-                : trimmedCdn;
-
         long totalDownloadedBytes = 0;
         long maxReportedBytes = 0;
         long lastReportTicks = 0;
@@ -135,6 +177,9 @@ public class PackageDownloader : IPackageDownloader
 
         var downloadedFilePaths = new string[totalCount];
         using var semaphore = new SemaphoreSlim(maxDegreeOfParallelism, maxDegreeOfParallelism);
+
+        bool hasFallbackMirrors = effectiveBaseUrls.Count > 1;
+        int maxAttempts = hasFallbackMirrors ? Math.Max(5, effectiveBaseUrls.Count * 2) : 5;
 
         var downloadTasks = packageList.Select(async item =>
         {
@@ -184,22 +229,24 @@ public class PackageDownloader : IPackageDownloader
                     return;
                 }
 
-                // 2. Download strictly over HTTPS with retry, stall timeout, and on-the-fly streaming MD5 verification
-                string primaryUrl = $"{effectiveBaseUrl}/{Uri.EscapeDataString(cleanGuid)}-{Uri.EscapeDataString(package.Name)}";
+                // 2. Download strictly over HTTPS with multi-mirror rotation, stall timeout, and streaming MD5 verification
                 bool downloaded = false;
                 Exception? lastException = null;
                 long packageHighWaterBytes = 0;
+                string encodedFilePart = $"{Uri.EscapeDataString(cleanGuid)}-{Uri.EscapeDataString(package.Name)}";
 
-                for (int attempt = 1; attempt <= 5; attempt++)
+                for (int attempt = 1; attempt <= maxAttempts; attempt++)
                 {
                     ct.ThrowIfCancellationRequested();
 
+                    string mirrorBase = effectiveBaseUrls[(attempt - 1) % effectiveBaseUrls.Count];
+                    string requestUrl = $"{mirrorBase}/{encodedFilePart}";
                     long bytesReadThisAttempt = 0;
                     string tempFile = $"{destinationFile}.{Guid.NewGuid():N}.part";
 
                     try
                     {
-                        using var req = new HttpRequestMessage(HttpMethod.Get, primaryUrl);
+                        using var req = new HttpRequestMessage(HttpMethod.Get, requestUrl);
                         using var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                         response.EnsureSuccessStatusCode();
 
@@ -303,12 +350,14 @@ public class PackageDownloader : IPackageDownloader
                         TryDeleteFile(tempFile);
                         lastException = ex;
 
-                        if (!IsTransientDownloadError(ex) || attempt >= 5)
+                        if (!ShouldRetryDownload(ex, hasFallbackMirrors) || attempt >= maxAttempts)
                         {
                             break;
                         }
 
-                        int delayMs = Math.Min(2000, 100 * (1 << (attempt - 1))) + Random.Shared.Next(0, 75);
+                        int delayMs = hasFallbackMirrors && attempt < effectiveBaseUrls.Count
+                            ? 15 + Random.Shared.Next(0, 20)
+                            : Math.Min(2000, 100 * (1 << Math.Min(attempt - 1, 4))) + Random.Shared.Next(0, 75);
                         await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
                     }
                 }
@@ -387,7 +436,7 @@ public class PackageDownloader : IPackageDownloader
         }
     }
 
-    private static bool IsTransientDownloadError(Exception ex)
+    private static bool ShouldRetryDownload(Exception ex, bool hasFallbackMirrors)
     {
         if (ex is UnauthorizedAccessException or SecurityException)
         {
@@ -397,7 +446,12 @@ public class PackageDownloader : IPackageDownloader
         if (ex is HttpRequestException hre &&
             hre.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
         {
-            return false;
+            if (!hasFallbackMirrors)
+            {
+                return false;
+            }
+
+            return hre.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound;
         }
 
         return true;
