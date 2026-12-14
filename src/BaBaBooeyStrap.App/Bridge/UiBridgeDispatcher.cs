@@ -1027,11 +1027,12 @@ public sealed class UiBridgeDispatcher : IDisposable
                 string? cursor = GetString(parameters, "cursor");
                 bool append = GetBool(parameters, "append") ?? false;
                 bool sortByPing = GetBool(parameters, "sortByPing") ?? false;
-                var query = new ServerBrowserQuery(
-                    LimitPerPage: 100, MaxPages: 1,
-                    MinAvailableSlots: 1, ExcludeFullGames: true, SortByPing: sortByPing,
-                    Cursor: cursor, EnrichRegions: true);
-                var pageTask = _vm.Companion.BrowsePublicServersAsync(placeId, query, append, ct);
+                var pageTask = _vm.Companion.BrowsePublicServersBatchAsync(
+                    placeId,
+                    cursor: cursor,
+                    append: append,
+                    sortByPing: sortByPing,
+                    ct: ct);
                 var infoTask = _vm.Companion.ResolveGameInfoAsync(placeId, ct);
                 await Task.WhenAll(pageTask, infoTask).ConfigureAwait(true);
                 var page = await pageTask.ConfigureAwait(true);

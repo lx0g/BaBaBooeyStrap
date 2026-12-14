@@ -13,7 +13,7 @@ public sealed class ProfileBundle
     public const int CurrentSchemaVersion = 2;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
-    public string AppVersion { get; set; } = "2.1.1";
+    public string AppVersion { get; set; } = "2.1.2";
     public DateTimeOffset ExportedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public Settings Settings { get; set; } = new();
     public Dictionary<string, object> FastFlags { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -40,7 +40,7 @@ public static class ProfileTransferService
         Settings settings,
         IFastFlagManager fastFlagManager,
         IJoinTargetStore joinTargetStore,
-        string appVersion = "2.1.1",
+        string appVersion = "2.1.2",
         bool includeCustomIntegrations = true,
         bool includePrivateLinks = true)
     {
@@ -85,7 +85,7 @@ public static class ProfileTransferService
         var bundle = new ProfileBundle
         {
             SchemaVersion = ProfileBundle.CurrentSchemaVersion,
-            AppVersion = string.IsNullOrWhiteSpace(appVersion) ? "2.1.1" : appVersion.Trim(),
+            AppVersion = string.IsNullOrWhiteSpace(appVersion) ? "2.1.2" : appVersion.Trim(),
             ExportedAtUtc = DateTimeOffset.UtcNow,
             Settings = clonedSettings,
             FastFlags = flagsCopy,

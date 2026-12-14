@@ -339,7 +339,7 @@ public sealed class LaunchSettingsViewModel : ViewModelBase
     // --- About ---
     public string AppVersion => typeof(MainWindowViewModel).Assembly.GetName().Version?.ToString()
         ?? Assembly.GetEntryAssembly()?.GetName().Version?.ToString()
-        ?? "2.1.1.0";
+        ?? "2.1.2.0";
 
     public string RuntimeInfo => $".NET {Environment.Version} | {(Environment.Is64BitProcess ? "win-x64" : "win-x86")} | {Environment.OSVersion}";
 

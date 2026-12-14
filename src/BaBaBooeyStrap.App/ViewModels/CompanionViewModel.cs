@@ -29,8 +29,21 @@ public sealed class CompanionViewModel : ViewModelBase, IDisposable
     private readonly WindowTilingService? _windowTilingService;
     private readonly Action<string, object?[]> _setLocalizedStatus;
 
+    public const int ServerBrowserBatchSize = 18;
+    public const int ServerBrowserApiPageLimit = 25;
+
+    private sealed class ServerBrowserSessionBuffer(long placeId, string? upstreamNextCursor, HashSet<string> deliveredIds)
+    {
+        public long PlaceId { get; } = placeId;
+        public Queue<PublicServerBrowserEntry> Buffered { get; } = new();
+        public string? UpstreamNextCursor { get; set; } = upstreamNextCursor;
+        public string? ContinuationToken { get; set; }
+        public HashSet<string> DeliveredIds { get; } = deliveredIds;
+    }
+
     private CompanionHudSnapshot _currentSnapshot;
     private ServerHopResult? _lastServerHopResult;
+    private ServerBrowserSessionBuffer? _serverBrowserBuffer;
     private bool _isLoadingServers;
     private string _statusMessage = string.Empty;
     private int _disposed;
@@ -325,6 +338,144 @@ public sealed class CompanionViewModel : ViewModelBase, IDisposable
         if (!(Companion.SavedBrowserGames?.RemoveAll(g => g.PlaceId == placeId) > 0)) return false;
         OnPropertyChanged(nameof(SavedBrowserGames));
         return true;
+    }
+
+    public async Task<ServerBrowserPage> BrowsePublicServersBatchAsync(
+        long placeId,
+        string? cursor = null,
+        bool append = false,
+        bool sortByPing = false,
+        int batchSize = ServerBrowserBatchSize,
+        CancellationToken ct = default)
+    {
+        int effectiveBatchSize = Math.Max(1, batchSize);
+        IsLoadingServers = true;
+        try
+        {
+            ServerBrowserSessionBuffer session;
+            if (append &&
+                !string.IsNullOrWhiteSpace(cursor) &&
+                _serverBrowserBuffer is { } existing &&
+                existing.PlaceId == placeId &&
+                string.Equals(existing.ContinuationToken, cursor, StringComparison.Ordinal))
+            {
+                session = existing;
+            }
+            else
+            {
+                if (!append)
+                {
+                    _serverBrowserBuffer = null;
+                }
+
+                var delivered = append
+                    ? PublicServers.Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                session = new ServerBrowserSessionBuffer(placeId, append ? cursor : null, delivered);
+            }
+
+            var batch = new List<PublicServerBrowserEntry>(effectiveBatchSize);
+            while (batch.Count < effectiveBatchSize && session.Buffered.Count > 0)
+            {
+                var next = session.Buffered.Dequeue();
+                if (session.DeliveredIds.Add(next.Id))
+                {
+                    batch.Add(next);
+                }
+            }
+
+            int pagesFetched = 0;
+            string? errorCode = null;
+            if (batch.Count < effectiveBatchSize && (!append || !string.IsNullOrWhiteSpace(session.UpstreamNextCursor)))
+            {
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    var query = new ServerBrowserQuery(
+                        LimitPerPage: ServerBrowserApiPageLimit,
+                        MaxPages: 1,
+                        MinAvailableSlots: 1,
+                        ExcludeFullGames: true,
+                        SortByPing: sortByPing,
+                        Cursor: session.UpstreamNextCursor,
+                        EnrichRegions: true);
+
+                    var page = await _roValraService.BrowsePublicServersAsync(placeId, query, ct).ConfigureAwait(true);
+                    ct.ThrowIfCancellationRequested();
+                    pagesFetched += page.PagesFetched;
+
+                    if (page.ErrorCode != null)
+                    {
+                        errorCode = page.ErrorCode;
+                        break;
+                    }
+
+                    session.UpstreamNextCursor = string.IsNullOrWhiteSpace(page.NextCursor) ? null : page.NextCursor;
+                    foreach (var server in page.Servers)
+                    {
+                        if (batch.Count < effectiveBatchSize)
+                        {
+                            if (session.DeliveredIds.Add(server.Id))
+                            {
+                                batch.Add(server);
+                            }
+                        }
+                        else if (!session.DeliveredIds.Contains(server.Id))
+                        {
+                            session.Buffered.Enqueue(server);
+                        }
+                    }
+
+                    if (batch.Count > 0 || string.IsNullOrWhiteSpace(session.UpstreamNextCursor))
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (errorCode != null && batch.Count == 0)
+            {
+                if (append && (!string.IsNullOrWhiteSpace(session.UpstreamNextCursor) || session.Buffered.Count > 0))
+                {
+                    _serverBrowserBuffer = session;
+                }
+
+                return new ServerBrowserPage(
+                    Array.Empty<PublicServerBrowserEntry>(),
+                    session.ContinuationToken,
+                    pagesFetched,
+                    errorCode);
+            }
+
+            if (!append)
+            {
+                PublicServers.Clear();
+            }
+
+            foreach (var server in batch)
+            {
+                PublicServers.Add(server);
+            }
+
+            bool hasMore = session.Buffered.Count > 0 || !string.IsNullOrWhiteSpace(session.UpstreamNextCursor);
+            if (hasMore)
+            {
+                session.ContinuationToken = session.Buffered.Count > 0
+                    ? $"batch:{Guid.NewGuid():N}"
+                    : session.UpstreamNextCursor;
+                _serverBrowserBuffer = session;
+            }
+            else
+            {
+                session.ContinuationToken = null;
+                _serverBrowserBuffer = null;
+            }
+
+            return new ServerBrowserPage(batch.AsReadOnly(), session.ContinuationToken, pagesFetched, ErrorCode: null);
+        }
+        finally
+        {
+            IsLoadingServers = false;
+        }
     }
 
     public Task<ServerBrowserPage> BrowsePublicServersAsync(

@@ -141,7 +141,11 @@ public sealed class UiBridgeDispatcherTests : IDisposable
         vm.Companion.SaveBrowserGame(1818, null, null);
 
         var result = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818, sortByPing = true });
-        service.Query.Should().Be(new ServerBrowserQuery(MaxPages: 1, SortByPing: true, EnrichRegions: true));
+        service.Query.Should().Be(new ServerBrowserQuery(
+            LimitPerPage: CompanionViewModel.ServerBrowserApiPageLimit,
+            MaxPages: 1,
+            SortByPing: true,
+            EnrichRegions: true));
         result.GetProperty("errorCode").ValueKind.Should().Be(JsonValueKind.Null);
         result.GetProperty("servers")[0].GetProperty("countryCode").GetString().Should().Be("LI");
         result.GetProperty("nextCursor").GetString().Should().Be("page2");
@@ -150,8 +154,68 @@ public sealed class UiBridgeDispatcherTests : IDisposable
         store.Prop.Companion.SavedBrowserGames.Should().ContainSingle().Which.Name.Should().Be("Test Game");
 
         await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818, cursor = "page2", append = true });
-        service.Query.Should().Be(new ServerBrowserQuery(MaxPages: 1, Cursor: "page2", EnrichRegions: true));
+        service.Query.Should().Be(new ServerBrowserQuery(
+            LimitPerPage: CompanionViewModel.ServerBrowserApiPageLimit,
+            MaxPages: 1,
+            Cursor: "page2",
+            EnrichRegions: true));
         vm.Companion.PublicServers.Select(s => s.Id).Should().Equal("first", "second");
+    }
+
+    [Fact]
+    public async Task Browser_ScansAtMost18ServersPerBatchAndLoadsBufferedOnLoadMore()
+    {
+        using var sandbox = new TestSandboxPaths();
+        using var scope = new GlobalPathsScope(sandbox);
+        var service = new PagedBatchServerService(totalServers: 50, pageSize: 25);
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox, authService: new BrowserAuthService(), roValraService: service);
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+
+        var first = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818 });
+        first.GetProperty("servers").GetArrayLength().Should().Be(18);
+        service.Calls.Should().Be(1);
+        service.LastQuery.Should().Be(new ServerBrowserQuery(
+            LimitPerPage: CompanionViewModel.ServerBrowserApiPageLimit,
+            MaxPages: 1,
+            EnrichRegions: true));
+        string? cursor1 = first.GetProperty("nextCursor").GetString();
+        cursor1.Should().NotBeNullOrWhiteSpace();
+        vm.Companion.PublicServers.Count.Should().Be(18);
+
+        var second = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818, cursor = cursor1, append = true });
+        second.GetProperty("servers").GetArrayLength().Should().Be(18);
+        service.Calls.Should().Be(2);
+        service.LastQuery?.Cursor.Should().Be("page2");
+        string? cursor2 = second.GetProperty("nextCursor").GetString();
+        cursor2.Should().NotBeNullOrWhiteSpace();
+        vm.Companion.PublicServers.Count.Should().Be(36);
+
+        var third = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818, cursor = cursor2, append = true });
+        third.GetProperty("servers").GetArrayLength().Should().Be(14);
+        service.Calls.Should().Be(2, "remaining buffered servers should load without an extra upstream call");
+        third.GetProperty("nextCursor").ValueKind.Should().Be(JsonValueKind.Null);
+        vm.Companion.PublicServers.Select(s => s.Id).Should().Equal(Enumerable.Range(1, 50).Select(i => $"srv-{i}"));
+    }
+
+    [Fact]
+    public async Task Browser_FreshScanClearsPreviousBuffer()
+    {
+        using var sandbox = new TestSandboxPaths();
+        using var scope = new GlobalPathsScope(sandbox);
+        var service = new PagedBatchServerService(totalServers: 30, pageSize: 25);
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox, authService: new BrowserAuthService(), roValraService: service);
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+
+        var first = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818 });
+        first.GetProperty("servers").GetArrayLength().Should().Be(18);
+        first.GetProperty("nextCursor").GetString().Should().NotBeNullOrWhiteSpace();
+
+        var fresh = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818 });
+        fresh.GetProperty("servers").GetArrayLength().Should().Be(18);
+        service.LastQuery?.Cursor.Should().BeNull();
+        vm.Companion.PublicServers.Count.Should().Be(18);
     }
 
     [Fact]
@@ -167,6 +231,38 @@ public sealed class UiBridgeDispatcherTests : IDisposable
         var result = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818 });
 
         result.GetProperty("errorCode").GetString().Should().Be("RateLimited");
+    }
+
+    private sealed class PagedBatchServerService(int totalServers, int pageSize) : IRoValraService
+    {
+        public int Calls { get; private set; }
+        public ServerBrowserQuery? LastQuery { get; private set; }
+
+        public Task<ServerLocationInfo?> ResolveServerLocationAsync(string ip, CancellationToken ct = default) =>
+            Task.FromResult<ServerLocationInfo?>(null);
+
+        public Task<ServerBrowserPage> BrowsePublicServersAsync(
+            long placeId, ServerBrowserQuery? query = null, CancellationToken ct = default)
+        {
+            Calls++;
+            LastQuery = query;
+            int offset = 0;
+            if (!string.IsNullOrWhiteSpace(query?.Cursor) &&
+                query.Cursor.StartsWith("page", StringComparison.Ordinal) &&
+                int.TryParse(query.Cursor.AsSpan(4), out int pageNumber) &&
+                pageNumber >= 2)
+            {
+                offset = (pageNumber - 1) * pageSize;
+            }
+
+            var items = Enumerable.Range(offset + 1, Math.Max(0, Math.Min(pageSize, totalServers - offset)))
+                .Select(i => new PublicServerBrowserEntry($"srv-{i}", i % 10 + 1, 20, 25 + i, 60, CountryCode: "US"))
+                .ToList();
+            string? nextCursor = offset + items.Count < totalServers
+                ? $"page{(offset / pageSize) + 2}"
+                : null;
+            return Task.FromResult(new ServerBrowserPage(items, nextCursor, 1));
+        }
     }
 
     private sealed class BrowserServerService : IRoValraService
