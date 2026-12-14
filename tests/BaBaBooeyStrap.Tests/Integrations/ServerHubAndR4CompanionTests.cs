@@ -1124,6 +1124,93 @@ public sealed class ServerHubAndR4CompanionTests : IDisposable
     }
 
     [Fact]
+    public async Task Browser_RoValraCooldownDoesNotBlockRoblox()
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("apis.rovalra.com/v1/datacenters/list").RespondWithStatus(HttpStatusCode.TooManyRequests);
+        handler.WhenGet("games.roblox.com/v1/games/1818/servers/0")
+            .RespondWithJson(new { data = new[] { new { id = "live", maxPlayers = 10 } } });
+        using var client = new HttpClient(new RetryAfterHandler(handler));
+        using var service = new RoValraService(client, clientLatitude: 39, clientLongitude: -77);
+
+        await service.BrowsePublicServersAsync(1818, new ServerBrowserQuery(EnrichRegions: true));
+        var page = await service.BrowsePublicServersAsync(1818);
+
+        handler.RecordedRequests.Count.Should().Be(3);
+        page.Servers.Should().ContainSingle().Which.Id.Should().Be("live");
+        page.ErrorCode.Should().BeNull();
+    }
+
+    private sealed class RetryAfterHandler(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var response = await base.SendAsync(request, ct);
+            if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                response.Headers.RetryAfter = new(TimeSpan.FromSeconds(30));
+            return response;
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests, "RateLimited")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, "FetchFailed")]
+    public async Task Browser_ReportsRobloxFetchErrors(HttpStatusCode status, string expected)
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("games.roblox.com/v1/games/1818/servers/0").RespondWithStatus(status);
+        using var service = new RoValraService(handler.ToHttpClient());
+
+        var page = await service.BrowsePublicServersAsync(1818);
+
+        page.PagesFetched.Should().Be(0);
+        page.ErrorCode.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(true, "CA")]
+    [InlineData(false, "SG")]
+    public async Task Browser_UsesDatacentersOrHubsWhenIpInfoFails(bool hasCenters, string country)
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("ipinfo.io/json").RespondWithStatus(HttpStatusCode.ServiceUnavailable);
+        object[] centers = hasCenters ? [new { location = new { country } }] : [];
+        handler.WhenGet("apis.rovalra.com/v1/datacenters/list").RespondWithJson(centers);
+        handler.WhenGet($"servers/region?place_id=1818&region={country}")
+            .RespondWithJson(new { servers = new[] { new { server_id = "live" } } });
+        handler.WhenGet("games.roblox.com/v1/games/1818/servers/0")
+            .RespondWithJson(new { data = new[] { new { id = "live", maxPlayers = 10 } } });
+        using var service = new RoValraService(handler.ToHttpClient());
+
+        var page = await service.BrowsePublicServersAsync(1818, new ServerBrowserQuery(EnrichRegions: true));
+
+        page.Servers.Should().ContainSingle().Which.CountryCode.Should().Be(country);
+        page.ErrorCode.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Browser_LoadMoreReusesCountryMapForPlace()
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("apis.rovalra.com/v1/datacenters/list")
+            .RespondWithJson(new[] { new { location = new { country = "US" } } });
+        handler.WhenGet("servers/region?place_id=1818&region=US")
+            .RespondWithJson(new { servers = new[] { new { server_id = "first" } } });
+        handler.WhenGet("games.roblox.com/v1/games/1818/servers/0")
+            .RespondWithJson(new { nextPageCursor = "next", data = new[] { new { id = "first", maxPlayers = 10 } } });
+        using var service = new RoValraService(handler.ToHttpClient(), clientLatitude: 39, clientLongitude: -77);
+        var query = new ServerBrowserQuery(MaxPages: 1, EnrichRegions: true);
+        var first = await service.BrowsePublicServersAsync(1818, query);
+        first.Servers.Should().ContainSingle().Which.CountryCode.Should().Be("US");
+        int requests = handler.RecordedRequests.Count;
+
+        var second = await service.BrowsePublicServersAsync(1818, query with { Cursor = first.NextCursor });
+
+        second.Servers.Should().ContainSingle().Which.CountryCode.Should().Be("US");
+        handler.RecordedRequests.Count.Should().Be(requests + 1, "only the Roblox page should be fetched");
+    }
+
+    [Fact]
     public async Task Browser_ForwardsEscapedCursorAndReturnsNextCursor()
     {
         var handler = new MockHttpMessageHandler();

@@ -31,7 +31,23 @@ interface CompanionViewProps {
 
 type SortMode = 'ping-asc' | 'players-desc' | 'players-asc' | 'fps-desc';
 
+interface BrowserSessionCache {
+  placeIdInput: string;
+  servers: PublicServerDto[];
+  nextCursor: string | null;
+  flagIcons: Record<string, string>;
+  activeBrowsePlaceId: number;
+  resolvedGameInfo: BrowserGameInfoDto | null;
+  sortMode: SortMode;
+  countryFilter: string;
+  viewMode: 'list' | 'grid';
+  browseError: string | null;
+}
+
+let cachedBrowserSession: BrowserSessionCache | null = null;
+
 interface BrowsePage {
+  errorCode?: string | null;
   servers: PublicServerDto[];
   nextCursor?: string | null;
   gameInfo?: BrowserGameInfoDto | null;
@@ -100,18 +116,19 @@ export function CompanionView({
   const initialPlaceId = String(
     comp.snapshot.placeId || parsePlaceId(state.accounts.launchTargetInput) || state.accounts.savedTargets[0]?.placeId || ''
   );
-  const [placeIdInput, setPlaceIdInput] = useState(initialPlaceId);
+  const [placeIdInput, setPlaceIdInput] = useState(() => cachedBrowserSession?.placeIdInput ?? initialPlaceId);
+  const [servers, setServers] = useState<PublicServerDto[]>(() => cachedBrowserSession?.servers ?? []);
+  const [nextCursor, setNextCursor] = useState<string | null>(() => cachedBrowserSession?.nextCursor ?? null);
+  const [flagIcons, setFlagIcons] = useState<Record<string, string>>(() => cachedBrowserSession?.flagIcons ?? {});
+  const [activeBrowsePlaceId, setActiveBrowsePlaceId] = useState(() => cachedBrowserSession?.activeBrowsePlaceId ?? 0);
+  const [resolvedGameInfo, setResolvedGameInfo] = useState<BrowserGameInfoDto | null>(() => cachedBrowserSession?.resolvedGameInfo ?? null);
+  const [sortMode, setSortMode] = useState<SortMode>(() => cachedBrowserSession?.sortMode ?? 'ping-asc');
+  const [countryFilter, setCountryFilter] = useState(() => cachedBrowserSession?.countryFilter ?? 'ALL');
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>(() => cachedBrowserSession?.viewMode ?? 'list');
+  const [browseError, setBrowseError] = useState<string | null>(() => cachedBrowserSession?.browseError ?? null);
   const pid = parsePlaceId(placeIdInput);
-  const [servers, setServers] = useState<PublicServerDto[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [flagIcons, setFlagIcons] = useState<Record<string, string>>({});
-  const [activeBrowsePlaceId, setActiveBrowsePlaceId] = useState(0);
-  const [sortMode, setSortMode] = useState<SortMode>('ping-asc');
-  const [countryFilter, setCountryFilter] = useState('ALL');
-  const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [isBrowsing, setIsBrowsing] = useState(false);
-  const [resolvedGameInfo, setResolvedGameInfo] = useState<BrowserGameInfoDto | null>(null);
   const [isManagingGames, setIsManagingGames] = useState(false);
   const [confirmDeleteGamePlaceId, setConfirmDeleteGamePlaceId] = useState<number | null>(null);
   const [showTargets, setShowTargets] = useState(false);
@@ -160,6 +177,16 @@ export function CompanionView({
   const [commandBarHotkeyDraft, setCommandBarHotkeyDraft] = useState(comp.commandBarHotkey);
 
   useEffect(() => {
+    cachedBrowserSession = {
+      placeIdInput, servers, nextCursor, flagIcons, activeBrowsePlaceId,
+      resolvedGameInfo, sortMode, countryFilter, viewMode, browseError,
+    };
+  }, [
+    placeIdInput, servers, nextCursor, flagIcons, activeBrowsePlaceId,
+    resolvedGameInfo, sortMode, countryFilter, viewMode, browseError,
+  ]);
+
+  useEffect(() => {
     if (!savedGames.length) setIsManagingGames(false);
     if (!isManagingGames || !savedGames.some((game) => game.placeId === confirmDeleteGamePlaceId)) {
       setConfirmDeleteGamePlaceId(null);
@@ -196,8 +223,11 @@ export function CompanionView({
     if (result?.removed) onNotify?.(isZh ? '已移除收藏遊戲' : 'Game removed', 'success');
   }
 
+  const previousPlaceId = useRef(comp.snapshot.placeId);
   useEffect(() => {
     const current = comp.snapshot.placeId;
+    if (current === previousPlaceId.current) return;
+    previousPlaceId.current = current;
     if (current && current > 0) {
       setPlaceIdInput((value) => value || String(current));
       setNotePlaceId((value) => value || String(current));
@@ -221,6 +251,15 @@ export function CompanionView({
 
   const activeCornerPos = corners.find((c) => c.id === comp.hudCorner)?.pos ?? 'top-3 right-3';
 
+  function reportBrowseError(errorCode?: string | null) {
+    const rateLimited = errorCode === 'RateLimited';
+    const message = rateLimited
+      ? (isZh ? 'Roblox 伺服器 API 暫時限流，請稍候幾秒後重試。' : 'Roblox server API is temporarily rate-limited. Please retry in a few seconds.')
+      : (isZh ? '掃描伺服器失敗，請檢查網路連線後重試。' : 'Failed to scan servers. Please check your connection and retry.');
+    setBrowseError(message);
+    onNotify?.(message, rateLimited ? 'warning' : 'error');
+  }
+
   const handleBrowse = async (overridePlaceId?: number) => {
     const placeId = overridePlaceId ?? pid;
     if (!placeId) {
@@ -228,21 +267,23 @@ export function CompanionView({
       return;
     }
     const seq = ++browseSeqRef.current;
+    setBrowseError(null);
     setPlaceIdInput(String(placeId));
     setIsBrowsing(true);
     setIsLoadingMore(false);
     setHopMessage('');
     try {
       const page = await onInvoke<BrowsePage>('companion.servers.browse', { placeId, sortByPing: sortMode === 'ping-asc' });
-      if (seq !== browseSeqRef.current || !page?.servers) return;
+      if (seq !== browseSeqRef.current) return;
+      if (page?.gameInfo) setResolvedGameInfo(page.gameInfo);
+      if (page?.errorCode != null || !page?.servers) return reportBrowseError(page?.errorCode);
       setServers(page.servers);
       setActiveBrowsePlaceId(placeId);
       setFlagIcons(page.flagIcons ?? {});
       setNextCursor(page.nextCursor ?? null);
-      if (page.gameInfo) setResolvedGameInfo(page.gameInfo);
       setCountryFilter((filter) => page.servers.some((s) => countryKey(s.countryCode) === filter) ? filter : 'ALL');
     } catch {
-      // The bridge reports errors. Preserve the last successful scan.
+      if (seq === browseSeqRef.current) reportBrowseError();
     } finally {
       if (seq === browseSeqRef.current) setIsBrowsing(false);
     }
@@ -258,12 +299,14 @@ export function CompanionView({
   const handleLoadMore = async () => {
     if (busy || !nextCursor || !hasScan) return;
     const seq = browseSeqRef.current;
+    setBrowseError(null);
     setIsLoadingMore(true);
     try {
       const page = await onInvoke<BrowsePage>('companion.servers.browse', {
         placeId: activeBrowsePlaceId, cursor: nextCursor, append: true, sortByPing: sortMode === 'ping-asc',
       });
-      if (seq !== browseSeqRef.current || !page?.servers) return;
+      if (seq !== browseSeqRef.current) return;
+      if (page?.errorCode != null || !page?.servers) return reportBrowseError(page?.errorCode);
       setServers((previous) => {
         const byJob = new Map(previous.map((server) => [server.jobId.toLowerCase(), server]));
         for (const server of page.servers) byJob.set(server.jobId.toLowerCase(), server);
@@ -272,7 +315,7 @@ export function CompanionView({
       setFlagIcons((previous) => ({ ...previous, ...page.flagIcons }));
       setNextCursor(page.nextCursor ?? null);
     } catch {
-      // Keep the cursor available for retry after a bridge error.
+      if (seq === browseSeqRef.current) reportBrowseError();
     } finally {
       if (seq === browseSeqRef.current) setIsLoadingMore(false);
     }
@@ -530,6 +573,19 @@ export function CompanionView({
           </button>
         </div>
 
+        {browseError && (
+          <div
+            role="alert"
+            className="mb-3 flex items-center justify-between gap-3 rounded-[var(--ui-radius-control)] border border-[var(--ui-warning)]/40 bg-[var(--ui-surface-elevated)] px-3 py-2 text-xs text-[var(--ui-warning)]"
+          >
+            <span>{browseError}</span>
+            <button type="button" className="ui-btn shrink-0 !text-xs" disabled={busy} onClick={() => void handleBrowse()}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              {isZh ? '重試' : 'Retry'}
+            </button>
+          </div>
+        )}
+
         <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
           {savedGames.map((game) => (
             <div
@@ -706,7 +762,7 @@ export function CompanionView({
             </div>
           </>
         )}
-        {hasScan && !servers.length && !busy && (
+        {hasScan && !servers.length && !busy && !browseError && (
           <p className="text-xs text-[var(--ui-text-muted)]">{isZh ? '找不到可加入的伺服器' : 'No joinable servers found.'}</p>
         )}
         {hasScan && nextCursor && (

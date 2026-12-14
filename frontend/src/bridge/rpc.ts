@@ -119,7 +119,7 @@ class UiBridgeClient {
     const isZh = navigator.language.toLowerCase().startsWith('zh');
     this.mockState = {
       needsOnboarding: false,
-      appVersion: '2.1.0',
+      appVersion: '2.1.1',
       runtimeInfo: '.NET 8.0 | win-x64 | WebView2 Showcase',
       paths: {
         base: 'C:\\Users\\Player\\AppData\\Local\\BaBaBooeyStrap',
@@ -178,7 +178,7 @@ class UiBridgeClient {
           cleanRobloxCrashDumps: false,
           cleanerStatusText: '142 MB ready to reclaim',
           isCleaning: false,
-          appUpdateStatusText: 'Up to date (2.1.0)',
+          appUpdateStatusText: 'Up to date (2.1.1)',
           isCheckingAppUpdate: false,
           liveLogs: [
             '[17:04:11] [INFO] Core.Bootstrapper: CDN mirror setup.rbxcdn.com selected (14ms)',
@@ -548,7 +548,7 @@ class UiBridgeClient {
       const gameInfo = { placeId, universeId: placeId, gameName, thumbnailUrl: null };
       if (method === 'companion.games.resolve') return { gameInfo } as unknown as T;
       return {
-        servers: s.companion.publicServers, nextCursor: null, gameInfo, flagIcons: {}, state: structuredClone(s),
+        servers: s.companion.publicServers, nextCursor: null, gameInfo, flagIcons: {}, errorCode: null, state: structuredClone(s),
       } as unknown as T;
     }
 

@@ -141,7 +141,8 @@ public sealed class UiBridgeDispatcherTests : IDisposable
         vm.Companion.SaveBrowserGame(1818, null, null);
 
         var result = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818, sortByPing = true });
-        service.Query.Should().Be(new ServerBrowserQuery(MaxPages: 2, SortByPing: true, EnrichRegions: true));
+        service.Query.Should().Be(new ServerBrowserQuery(MaxPages: 1, SortByPing: true, EnrichRegions: true));
+        result.GetProperty("errorCode").ValueKind.Should().Be(JsonValueKind.Null);
         result.GetProperty("servers")[0].GetProperty("countryCode").GetString().Should().Be("LI");
         result.GetProperty("nextCursor").GetString().Should().Be("page2");
         result.GetProperty("gameInfo").GetProperty("gameName").GetString().Should().Be("Test Game");
@@ -153,8 +154,24 @@ public sealed class UiBridgeDispatcherTests : IDisposable
         vm.Companion.PublicServers.Select(s => s.Id).Should().Equal("first", "second");
     }
 
+    [Fact]
+    public async Task Browser_ForwardsRateLimitError()
+    {
+        using var sandbox = new TestSandboxPaths();
+        using var scope = new GlobalPathsScope(sandbox);
+        var service = new BrowserServerService { RateLimited = true };
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox, authService: new BrowserAuthService(), roValraService: service);
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+
+        var result = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818 });
+
+        result.GetProperty("errorCode").GetString().Should().Be("RateLimited");
+    }
+
     private sealed class BrowserServerService : IRoValraService
     {
+        public bool RateLimited { get; init; }
         public ServerBrowserQuery? Query { get; private set; }
 
         public Task<ServerLocationInfo?> ResolveServerLocationAsync(string ip, CancellationToken ct = default) =>
@@ -164,6 +181,8 @@ public sealed class UiBridgeDispatcherTests : IDisposable
             long placeId, ServerBrowserQuery? query = null, CancellationToken ct = default)
         {
             Query = query;
+            if (RateLimited)
+                return Task.FromResult(new ServerBrowserPage([], null, 0, ErrorCode: "RateLimited"));
             var first = new PublicServerBrowserEntry("first", 1, 10, 20, 60, CountryCode: "LI");
             return Task.FromResult(query?.Cursor == null
                 ? new ServerBrowserPage([first], "page2", 1)

@@ -24,6 +24,8 @@ public sealed class RoValraService : IRoValraService, IDisposable
     private static readonly TimeSpan MaxRetryAfterCooldown = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan PositiveCacheTtl = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan BrowserCountryCacheTtl = TimeSpan.FromSeconds(90);
+    private static readonly string[] BrowserHubCountries = ["US", "SG", "JP", "GB", "DE", "NL", "FR", "AU", "HK", "KR", "BR", "IN"];
 
     private readonly record struct CacheEntry<T>(T Value, DateTime ExpiresUtc);
     private readonly record struct IpInfoLookup(bool Success, bool IsBogon, string City, string Region, string Country, double Latitude, double Longitude);
@@ -88,7 +90,8 @@ public sealed class RoValraService : IRoValraService, IDisposable
     private readonly SemaphoreSlim[] _stripedLocks = Enumerable.Range(0, LockStripeCount)
         .Select(_ => new SemaphoreSlim(1, 1))
         .ToArray();
-    private long _rateLimitUntilUtcTicks;
+    private readonly ConcurrentDictionary<string, long> _hostRateLimitUntilUtcTicks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<long, CacheEntry<IReadOnlyDictionary<string, string>>> _browserCountryCache = new();
     private int _disposed;
 
     public RoValraService(
@@ -567,7 +570,8 @@ public sealed class RoValraService : IRoValraService, IDisposable
         return allocations;
     }
 
-    private async Task<List<string>> GetOrderedBestRegionsAsync(CancellationToken ct, int maxRegions = MaxBestRegionsToQuery)
+    private async Task<List<string>> GetOrderedBestRegionsAsync(
+        CancellationToken ct, int maxRegions = MaxBestRegionsToQuery, bool allowFallbackWithoutClientGeo = false)
     {
         double clientLat = _clientLatitude ?? 0;
         double clientLon = _clientLongitude ?? 0;
@@ -579,7 +583,20 @@ public sealed class RoValraService : IRoValraService, IDisposable
             var selfInfo = await GetCachedSelfIpInfoAsync(ct).ConfigureAwait(false);
             if (!selfInfo.Success || string.IsNullOrWhiteSpace(selfInfo.Country))
             {
-                return [];
+                if (!allowFallbackWithoutClientGeo) return [];
+
+                var centers = await GetCachedDataCentersAsync(ct).ConfigureAwait(false);
+                if (centers.Count == 0) return BrowserHubCountries.Take(maxRegions).ToList();
+
+                return centers.Select(dc => dc.Country)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(country =>
+                    {
+                        int rank = Array.IndexOf(BrowserHubCountries, NormalizeCountryToIso(country));
+                        return rank < 0 ? int.MaxValue : rank;
+                    })
+                    .Take(maxRegions)
+                    .ToList();
             }
 
             clientLat = selfInfo.Latitude;
@@ -611,7 +628,8 @@ public sealed class RoValraService : IRoValraService, IDisposable
         long placeId,
         IReadOnlyList<string> orderedRegions,
         CancellationToken ct,
-        int maxConcurrency = MaxConcurrentRegionQueries)
+        int maxConcurrency = MaxConcurrentRegionQueries,
+        bool preservePartialResults = false)
     {
         var results = new IReadOnlyList<string>[orderedRegions.Count];
         using var concurrencyGate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
@@ -629,7 +647,17 @@ public sealed class RoValraService : IRoValraService, IDisposable
             }
         }).ToArray();
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (preservePartialResults)
+        {
+            // WhenAll has settled every task. Keep completed slots in closest-first order.
+            _logger.Debug("RoValraService", $"Incomplete region lookup for place {placeId}: {ex.Message}");
+            for (int i = 0; i < results.Length; i++)
+                results[i] ??= Array.Empty<string>();
+        }
         return results;
     }
 
@@ -640,17 +668,21 @@ public sealed class RoValraService : IRoValraService, IDisposable
         return servers.Values.ToArray();
     }
 
-    private async Task<Dictionary<string, string>> GetBrowserCountriesAsync(long placeId, CancellationToken ct)
+    private async Task<IReadOnlyDictionary<string, string>> GetBrowserCountriesAsync(long placeId, CancellationToken ct)
     {
+        if (_browserCountryCache.TryGetValue(placeId, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+            return cached.Value;
+
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromMilliseconds(3500));
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var serverIdToIso = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var regions = await GetOrderedBestRegionsAsync(timeout.Token, MaxBrowserRegionsToQuery).ConfigureAwait(false);
-            var lists = await QueryOrderedRegionsServerIdsAsync(placeId, regions, timeout.Token, maxConcurrency: 4)
+            var regions = await GetOrderedBestRegionsAsync(timeout.Token, MaxBrowserRegionsToQuery, allowFallbackWithoutClientGeo: true)
                 .ConfigureAwait(false);
-            timeout.Token.ThrowIfCancellationRequested();
+            var lists = await QueryOrderedRegionsServerIdsAsync(placeId, regions, timeout.Token, maxConcurrency: 4, preservePartialResults: true)
+                .ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             for (int i = 0; i < regions.Count; i++)
             {
                 string iso = NormalizeCountryToIso(regions[i]);
@@ -663,7 +695,16 @@ public sealed class RoValraService : IRoValraService, IDisposable
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             _logger.Debug("RoValraService", $"Browser country lookup failed for place {placeId}: {ex.Message}");
-            serverIdToIso.Clear();
+        }
+        if (serverIdToIso.Count > 0)
+        {
+            var now = DateTime.UtcNow;
+            foreach (var entry in _browserCountryCache)
+            {
+                if (entry.Value.ExpiresUtc <= now)
+                    _browserCountryCache.TryRemove(entry);
+            }
+            _browserCountryCache[placeId] = new(serverIdToIso, now.Add(BrowserCountryCacheTtl));
         }
         return serverIdToIso;
     }
@@ -687,6 +728,8 @@ public sealed class RoValraService : IRoValraService, IDisposable
         var countriesTask = effective.EnrichRegions ? GetBrowserCountriesAsync(placeId, ct) : null;
         string? cursor = effective.Cursor;
         int pagesFetched = 0;
+        bool sawRateLimit = false;
+        bool sawFailure = false;
 
         try
         {
@@ -700,14 +743,16 @@ public sealed class RoValraService : IRoValraService, IDisposable
                     url += $"&cursor={Uri.EscapeDataString(cursor)}";
                 }
 
-                var (ok, json) = await FetchJsonCappedAsync(url, ct).ConfigureAwait(false);
+                var (ok, json, rateLimited) = await FetchJsonDetailedAsync(url, ct).ConfigureAwait(false);
                 if (!ok || json == null)
                 {
+                    sawRateLimit = rateLimited;
+                    sawFailure = true;
                     break;
                 }
 
-                pagesFetched++;
                 using var doc = JsonDocument.Parse(json);
+                pagesFetched++;
                 var root = doc.RootElement;
 
                 if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
@@ -753,6 +798,7 @@ public sealed class RoValraService : IRoValraService, IDisposable
         }
         catch (Exception ex)
         {
+            sawFailure = true;
             _logger.Debug("RoValraService", $"BrowsePublicServersAsync failed for place {placeId}: {ex.Message}");
         }
 
@@ -776,7 +822,8 @@ public sealed class RoValraService : IRoValraService, IDisposable
                 .ThenBy(s => s.Id, StringComparer.OrdinalIgnoreCase);
         }
 
-        return new ServerBrowserPage(ordered.ToList().AsReadOnly(), cursor, pagesFetched);
+        string? errorCode = pagesFetched == 0 ? (sawRateLimit ? "RateLimited" : sawFailure ? "FetchFailed" : null) : null;
+        return new ServerBrowserPage(ordered.ToList().AsReadOnly(), cursor, pagesFetched, errorCode);
     }
 
     public async Task<int?> ProbeEndpointRttAsync(
@@ -1248,12 +1295,18 @@ public sealed class RoValraService : IRoValraService, IDisposable
 
     private async Task<(bool Ok, string? Json)> FetchJsonCappedAsync(string url, CancellationToken ct)
     {
+        var (ok, json, _) = await FetchJsonDetailedAsync(url, ct).ConfigureAwait(false);
+        return (ok, json);
+    }
+
+    private async Task<(bool Ok, string? Json, bool RateLimited)> FetchJsonDetailedAsync(string url, CancellationToken ct)
+    {
+        string host = Uri.TryCreate(url, UriKind.Absolute, out var parsedUri) ? parsedUri.Host : string.Empty;
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            long rateLimitUntilTicks = Volatile.Read(ref _rateLimitUntilUtcTicks);
-            if (rateLimitUntilTicks > DateTimeOffset.UtcNow.UtcTicks)
+            if (_hostRateLimitUntilUtcTicks.TryGetValue(host, out long until) && until > DateTimeOffset.UtcNow.UtcTicks)
             {
-                return (false, null);
+                return (false, null, true);
             }
 
             using var resp = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
@@ -1261,7 +1314,7 @@ public sealed class RoValraService : IRoValraService, IDisposable
                 !TryValidateExternalHttpsEndpoint(finalUri.OriginalString))
             {
                 _logger.Warn("RoValraService", $"Rejected response redirected to non-public or non-HTTPS URI '{finalUri}'.");
-                return (false, null);
+                return (false, null, false);
             }
 
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
@@ -1282,21 +1335,21 @@ public sealed class RoValraService : IRoValraService, IDisposable
 
                     TimeSpan capped = retryAfter.Value <= MaxRetryAfterCooldown ? retryAfter.Value : MaxRetryAfterCooldown;
                     long untilTicks = DateTimeOffset.UtcNow.Add(capped).UtcTicks;
-                    Interlocked.Exchange(ref _rateLimitUntilUtcTicks, untilTicks);
+                    _hostRateLimitUntilUtcTicks.AddOrUpdate(host, untilTicks, (_, existing) => Math.Max(existing, untilTicks));
                 }
 
-                return (false, null);
+                return (false, null, true);
             }
 
             if (!resp.IsSuccessStatusCode)
             {
-                return (false, null);
+                return (false, null, false);
             }
 
             if (resp.Content.Headers.ContentLength > MaxJsonResponseBytes)
             {
                 _logger.Warn("RoValraService", $"Rejected oversized JSON response ({resp.Content.Headers.ContentLength} bytes) from '{url}'.");
-                return (false, null);
+                return (false, null, false);
             }
 
             using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1311,16 +1364,16 @@ public sealed class RoValraService : IRoValraService, IDisposable
                 if (totalRead > MaxJsonResponseBytes)
                 {
                     _logger.Warn("RoValraService", $"Aborted streaming JSON response exceeding {MaxJsonResponseBytes} bytes from '{url}'.");
-                    return (false, null);
+                    return (false, null, false);
                 }
                 ms.Write(buffer, 0, read);
             }
 
             string json = Encoding.UTF8.GetString(ms.ToArray());
-            return (true, json);
+            return (true, json, false);
         }
 
-        return (false, null);
+        return (false, null, false);
     }
 
     private static bool TryValidateExternalHttpsEndpoint(string? endpoint) =>

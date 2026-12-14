@@ -47,7 +47,8 @@ public sealed record PublicServerBrowserEntry(
 public sealed record ServerBrowserPage(
     IReadOnlyList<PublicServerBrowserEntry> Servers,
     string? NextCursor,
-    int PagesFetched);
+    int PagesFetched,
+    string? ErrorCode = null);
 
 public sealed record ServerHopResult(
     string ServerId,

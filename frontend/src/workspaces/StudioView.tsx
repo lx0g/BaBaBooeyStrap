@@ -401,22 +401,20 @@ export function StudioView({ state, isZh, onPatch, onInvoke, onNotify }: StudioV
       {/* TAB 1: TWO-TIER FASTFLAGS (Plain-Language Controls + Advanced Drawer) */}
       {tab === 'FastFlags' && (
         <div className="space-y-4">
-          <SpotlightCard skin={skin} intensity={intensity} className="flex flex-wrap items-center justify-between gap-4 p-4">
-            <div className="min-w-[220px] max-w-xl flex-1">
-              <SpringSwitch
-                checked={state.studio.useFastFlagManager}
-                onChange={(v) => void onPatch({ useFastFlagManager: v })}
-                skin={skin}
-                intensity={intensity}
-                label={isZh ? '啟用 FastFlag 引擎設定覆寫' : 'Enable FastFlag Engine Overrides'}
-                description={
-                  isZh
-                    ? '開啟後下方所有畫質、幀率與優化開關才會套用至 Roblox 啟動設定'
-                    : 'Applies graphics, FPS & optimization tweaks below to ClientAppSettings.json'
-                }
-              />
-            </div>
-            <div className="relative z-10 flex shrink-0 flex-wrap items-center gap-2">
+          <SpotlightCard skin={skin} intensity={intensity} className="space-y-3 p-4">
+            <SpringSwitch
+              checked={state.studio.useFastFlagManager}
+              onChange={(v) => void onPatch({ useFastFlagManager: v })}
+              skin={skin}
+              intensity={intensity}
+              label={isZh ? '啟用 FastFlag 引擎設定覆寫' : 'Enable FastFlag Engine Overrides'}
+              description={
+                isZh
+                  ? '開啟後下方所有畫質、幀率與優化開關才會套用至 Roblox 啟動設定'
+                  : 'Applies graphics, FPS & optimization tweaks below to ClientAppSettings.json'
+              }
+            />
+            <div className="flex flex-wrap items-center gap-2 border-t pt-3" style={{ borderColor: 'var(--ui-border)' }}>
               <button
                 type="button"
                 data-testid="open-flag-editor-drawer"

@@ -1028,7 +1028,7 @@ public sealed class UiBridgeDispatcher : IDisposable
                 bool append = GetBool(parameters, "append") ?? false;
                 bool sortByPing = GetBool(parameters, "sortByPing") ?? false;
                 var query = new ServerBrowserQuery(
-                    LimitPerPage: 100, MaxPages: string.IsNullOrWhiteSpace(cursor) ? 2 : 1,
+                    LimitPerPage: 100, MaxPages: 1,
                     MinAvailableSlots: 1, ExcludeFullGames: true, SortByPing: sortByPing,
                     Cursor: cursor, EnrichRegions: true);
                 var pageTask = _vm.Companion.BrowsePublicServersAsync(placeId, query, append, ct);
@@ -1059,6 +1059,7 @@ public sealed class UiBridgeDispatcher : IDisposable
                     nextCursor = page.NextCursor,
                     gameInfo = MapBrowserGameInfo(gameInfo),
                     flagIcons,
+                    errorCode = page.ErrorCode,
                     state = BuildStateSnapshot()
                 };
             }
