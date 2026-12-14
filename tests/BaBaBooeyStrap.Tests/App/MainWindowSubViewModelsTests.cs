@@ -220,8 +220,7 @@ public sealed class MainWindowSubViewModelsTests : IDisposable
     [Fact]
     public void MainWindowViewModel_TracksUnsavedChanges_AndFlushesGlobalSettingsOnSave()
     {
-        var paths = new PathProvider(_tempDir);
-        paths.EnsureDirectoriesExist();
+        using var paths = new TestSandboxPaths();
         var settingsMgr = new JsonManager<Settings>(paths.SettingsFile);
 
         var vm = new MainWindowViewModel(settingsMgr.Prop, paths: paths);

@@ -21,7 +21,7 @@ namespace BaBaBooeyStrap.Tests.Tier1_FeatureCoverage;
 public sealed class Core_SchemaV2AndLocaleTests
 {
     // =========================================================================
-    // Feature #1: Version 2.1.4 Metadata, Settings v2, Migration, ProfileTransferService
+    // Feature #1: Version 2.1.5 Metadata, Settings v2, Migration, ProfileTransferService
     // =========================================================================
 
     [Fact]
@@ -36,10 +36,10 @@ public sealed class Core_SchemaV2AndLocaleTests
 
         foreach (Assembly asm in assemblies)
         {
-            asm.GetName().Version.Should().Be(new Version(2, 1, 4, 0), $"assembly {asm.GetName().Name} must report 2.1.4.0");
+            asm.GetName().Version.Should().Be(new Version(2, 1, 5, 0), $"assembly {asm.GetName().Name} must report 2.1.5.0");
             string? infoVersion = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
             infoVersion.Should().NotBeNullOrWhiteSpace();
-            infoVersion!.Should().StartWith("2.1.4");
+            infoVersion!.Should().StartWith("2.1.5");
         }
     }
 
@@ -190,7 +190,7 @@ public sealed class Core_SchemaV2AndLocaleTests
 
         var imported = ProfileTransferService.ImportFromFile(bundlePath);
         imported.SchemaVersion.Should().Be(ProfileBundle.CurrentSchemaVersion);
-        imported.AppVersion.Should().Be("2.1.4");
+        imported.AppVersion.Should().Be("2.1.5");
         imported.SavedTargets.Should().ContainSingle(t => t.Name == "PublicPlace");
         imported.Settings.ThemePalette.Should().Be(ThemePalette.SakuraInk);
         imported.Settings.ExperienceProfiles.Should().ContainSingle();

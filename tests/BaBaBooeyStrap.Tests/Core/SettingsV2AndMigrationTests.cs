@@ -214,7 +214,7 @@ public sealed class SettingsV2AndMigrationTests : IDisposable
 
         var importedV2 = ProfileTransferService.ImportFromFile(v2Path);
         importedV2.SchemaVersion.Should().Be(2);
-        importedV2.AppVersion.Should().Be("2.1.4");
+        importedV2.AppVersion.Should().Be("2.1.5");
         importedV2.Settings.ThemePalette.Should().Be(ThemePalette.EmeraldTerminal);
         importedV2.Settings.ExperienceProfiles.Should().ContainSingle(p => p.PlaceId == 1818);
         importedV2.Settings.ModPacks.Should().ContainSingle(m => m.Id == "mp1");

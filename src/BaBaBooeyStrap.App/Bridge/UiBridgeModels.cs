@@ -44,7 +44,7 @@ public sealed class AppBootstrapDto
     public Dictionary<string, string> EnStrings { get; set; } = new();
     public Dictionary<string, string> ZhStrings { get; set; } = new();
     public bool NeedsOnboarding { get; set; }
-    public string AppVersion { get; set; } = "2.1.4";
+    public string AppVersion { get; set; } = "2.1.5";
     public string RuntimeInfo { get; set; } = string.Empty;
     public UiPathsDto Paths { get; set; } = new();
     public List<MonitorDto> Monitors { get; set; } = [];

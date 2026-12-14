@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import type { AnimationIntensity, UiStyle } from '../bridge/types';
 import type { SkinPaletteTokens } from './tokens';
 
@@ -20,19 +20,39 @@ interface Particle {
   hueShift: number;
 }
 
+function syncParticleCount(particles: Particle[], targetCount: number, width: number, height: number) {
+  if (particles.length > targetCount) particles.length = targetCount;
+  while (particles.length < targetCount) {
+    particles.push({
+      x: Math.random() * width,
+      y: Math.random() * height,
+      vx: (Math.random() - 0.5) * 0.32,
+      vy: (Math.random() - 0.5) * 0.32,
+      r: 1 + Math.random() * 1.9,
+      alpha: 0.16 + Math.random() * 0.38,
+      hueShift: Math.random(),
+    });
+  }
+}
+
 export function AmbientCanvas({ skin, intensity, isLight, tokens, igniteTick }: AmbientCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const configRef = useRef({ skin, intensity, isLight, tokens });
+  configRef.current = { skin, intensity, isLight, tokens };
+  const phaseRef = useRef(0);
+  const particlesRef = useRef<Particle[]>([]);
+  const syncPlaybackRef = useRef<(() => void) | null>(null);
   const pointerRef = useRef({ x: -999, y: -999, active: false });
   const shockwavesRef = useRef<{ x: number; y: number; r: number; alpha: number }[]>([]);
 
   useEffect(() => {
-    if (igniteTick > 0 && intensity !== 'Reduced') {
+    if (igniteTick > 0 && configRef.current.intensity !== 'Reduced') {
       const canvas = canvasRef.current;
       const w = canvas?.clientWidth || window.innerWidth;
       const h = canvas?.clientHeight || window.innerHeight;
       shockwavesRef.current.push({ x: w * 0.5, y: h * 0.34, r: 16, alpha: 0.9 });
     }
-  }, [igniteTick, intensity]);
+  }, [igniteTick]);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
@@ -49,39 +69,33 @@ export function AmbientCanvas({ skin, intensity, isLight, tokens, igniteTick }: 
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let rafId = 0;
+    let rafId: number | null = null;
+    let previousTime: number | null = null;
     let width = 0;
     let height = 0;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       width = canvas.parentElement?.clientWidth || window.innerWidth;
       height = canvas.parentElement?.clientHeight || window.innerHeight;
-      canvas.width = Math.max(1, Math.floor(width * dpr));
-      canvas.height = Math.max(1, Math.floor(height * dpr));
+      const nextW = Math.max(1, Math.floor(width * dpr));
+      const nextH = Math.max(1, Math.floor(height * dpr));
+      if (canvas.width !== nextW || canvas.height !== nextH) {
+        canvas.width = nextW;
+        canvas.height = nextH;
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
     resize();
-    window.addEventListener('resize', resize);
-
-    const particleCount = intensity === 'MaxKinetic' ? 56 : 28;
-    const particles: Particle[] = Array.from({ length: particleCount }, () => ({
-      x: Math.random() * Math.max(800, width),
-      y: Math.random() * Math.max(600, height),
-      vx: (Math.random() - 0.5) * 0.32,
-      vy: (Math.random() - 0.5) * 0.32,
-      r: 1 + Math.random() * 1.9,
-      alpha: 0.16 + Math.random() * 0.38,
-      hueShift: Math.random(),
-    }));
 
     const drawStaticBackdrop = () => {
+      const { tokens, isLight } = configRef.current;
       ctx.clearRect(0, 0, width, height);
       const g1 = ctx.createRadialGradient(width * 0.18, height * 0.18, 20, width * 0.18, height * 0.18, width * 0.55);
       g1.addColorStop(0, hexAlpha(tokens.blob1, isLight ? 0.14 : 0.24));
@@ -96,23 +110,20 @@ export function AmbientCanvas({ skin, intensity, isLight, tokens, igniteTick }: 
       ctx.fillRect(0, 0, width, height);
     };
 
-    if (intensity === 'Reduced') {
-      drawStaticBackdrop();
-      return () => {
-        window.removeEventListener('resize', resize);
-      };
-    }
-
-    const start = performance.now();
-    const speedMult = intensity === 'MaxKinetic' ? 1.55 : 1.0;
-
     const frame = (now: number) => {
+      const { skin, intensity, isLight, tokens } = configRef.current;
+      const dt = previousTime === null ? 0 : (now - previousTime) / 1000;
+      previousTime = now;
       if (document.hidden) {
         rafId = requestAnimationFrame(frame);
         return;
       }
 
-      const t = ((now - start) / 1000) * speedMult;
+      const speedMult = intensity === 'MaxKinetic' ? 1.55 : 1;
+      phaseRef.current += Math.min(dt, 0.1) * speedMult;
+      const t = phaseRef.current;
+      const particles = particlesRef.current;
+      syncParticleCount(particles, intensity === 'MaxKinetic' ? 56 : 28, width, height);
       ctx.clearRect(0, 0, width, height);
 
       const mx = pointerRef.current.active ? pointerRef.current.x : width * 0.5;
@@ -272,11 +283,31 @@ export function AmbientCanvas({ skin, intensity, isLight, tokens, igniteTick }: 
       rafId = requestAnimationFrame(frame);
     };
 
-    rafId = requestAnimationFrame(frame);
-    return () => {
-      cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', resize);
+    syncPlaybackRef.current = () => {
+      if (configRef.current.intensity === 'Reduced') {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        rafId = null;
+        previousTime = null;
+        drawStaticBackdrop();
+      } else if (rafId === null) {
+        rafId = requestAnimationFrame(frame);
+      }
     };
+
+    const onResize = () => {
+      resize();
+      if (configRef.current.intensity === 'Reduced') drawStaticBackdrop();
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      syncPlaybackRef.current = null;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    syncPlaybackRef.current?.();
   }, [skin, intensity, isLight, tokens]);
 
   return (

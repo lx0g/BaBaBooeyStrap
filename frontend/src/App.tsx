@@ -116,7 +116,7 @@ export function App() {
   const isLight = useMemo(() => {
     if (!state) return false;
     return resolveIsLight(state.appearance.themeMode, state.appearance.resolvedTheme);
-  }, [state]);
+  }, [state?.appearance.themeMode, state?.appearance.resolvedTheme]);
 
   const tokens = useMemo(() => {
     if (!state) return buildSkinTokens('ObsidianFlow', 'ObsidianIndigo', false, 190);
@@ -126,7 +126,7 @@ export function App() {
       isLight,
       state.appearance.acrylicBackgroundOpacity
     );
-  }, [state, isLight]);
+  }, [state?.appearance.uiStyle, state?.appearance.themePalette, isLight, state?.appearance.acrylicBackgroundOpacity]);
 
   useEffect(() => {
     applyTokensToCssVars(tokens);

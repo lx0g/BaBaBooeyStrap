@@ -43,6 +43,8 @@ public partial class MainWindow : Window
     private bool _allowRealClose;
     private bool _shownTrayBalloon;
     private volatile bool _webViewReady;
+    private (UiStyle Style, ThemePalette Palette, bool IsLight, bool UseAcrylic,
+        byte AcrylicOpacity, bool WebViewReady, bool HasHwnd)? _lastHostChrome;
 
     public MainWindowViewModel ViewModel { get; }
     public UiBridgeDispatcher Bridge { get; }
@@ -312,6 +314,7 @@ public partial class MainWindow : Window
             };
 
             _webViewReady = true;
+            SyncHostChromeVisuals();
             core.Navigate(VirtualIndexUrl);
         }
         catch (Exception ex)
@@ -412,11 +415,24 @@ public partial class MainWindow : Window
             return;
         }
 
-        bool isLight = ThemeService.ResolveApplicationTheme(ViewModel.WindowIntegrations.CurrentThemeMode) == ApplicationTheme.Light;
-        var tokens = UiSkinVisualTokens.Resolve(
-            ViewModel.WindowIntegrations.CurrentUiStyle,
-            ViewModel.WindowIntegrations.CurrentPalette,
-            isLight);
+        ApplyHostChromeIfChanged();
+        (Application.Current as App)?.RefreshCompanionHudNow();
+    }
+
+    private void ApplyHostChromeIfChanged()
+    {
+        var settings = ViewModel.WindowIntegrations;
+        var signature = (
+            Style: settings.CurrentUiStyle,
+            Palette: settings.CurrentPalette,
+            IsLight: ThemeService.ResolveApplicationTheme(settings.CurrentThemeMode) == ApplicationTheme.Light,
+            UseAcrylic: settings.UseAcrylicBackground,
+            AcrylicOpacity: settings.AcrylicBackgroundOpacity,
+            WebViewReady: _webViewReady && UiWebView.CoreWebView2 != null,
+            HasHwnd: new WindowInteropHelper(this).Handle != nint.Zero);
+        if (_lastHostChrome == signature) return;
+
+        var tokens = UiSkinVisualTokens.Resolve(signature.Style, signature.Palette, signature.IsLight);
 
         Background = tokens.CanvasBrush;
         RootHostGrid.Background = tokens.CanvasBrush;
@@ -425,12 +441,10 @@ public partial class MainWindow : Window
         LoadingTitle.Foreground = tokens.TextPrimaryBrush;
         LoadingSubtitle.Foreground = tokens.TextMutedBrush;
 
-        byte tint = ViewModel.WindowIntegrations.UseAcrylicBackground
-            ? ViewModel.WindowIntegrations.AcrylicBackgroundOpacity
-            : byte.MaxValue;
-        ThemeService.ApplyWorkspacePalette(Resources, ViewModel.WindowIntegrations.CurrentPalette, isLight, tint);
+        byte tint = signature.UseAcrylic ? signature.AcrylicOpacity : byte.MaxValue;
+        ThemeService.ApplyWorkspacePalette(Resources, signature.Palette, signature.IsLight, tint);
 
-        if (_webViewReady && UiWebView.CoreWebView2 != null)
+        if (signature.WebViewReady)
         {
             try
             {
@@ -443,13 +457,8 @@ public partial class MainWindow : Window
             catch { }
         }
 
-        UiSkinVisualTokens.ApplyWindowFrameChrome(
-            this,
-            ViewModel.WindowIntegrations.CurrentUiStyle,
-            ViewModel.WindowIntegrations.CurrentPalette,
-            isLight);
-
-        (Application.Current as App)?.RefreshCompanionHudNow();
+        UiSkinVisualTokens.ApplyWindowFrameChrome(this, signature.Style, signature.Palette, signature.IsLight);
+        _lastHostChrome = signature;
     }
 
     private void OnApplicationThemeChanged(ApplicationTheme current, Color accent) => SyncHostChromeVisuals();
