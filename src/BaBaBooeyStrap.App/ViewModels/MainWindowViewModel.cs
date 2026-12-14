@@ -169,7 +169,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
             resolvedErgonomics,
             windowManipulationService,
             windowTilingService,
-            SetLocalizedStatus);
+            SetLocalizedStatus,
+            authService: authService);
 
         SaveSettingsCommand = new RelayCommand(
             param =>

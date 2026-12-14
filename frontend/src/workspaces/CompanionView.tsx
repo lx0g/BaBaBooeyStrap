@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Bookmark,
+  Gamepad2,
+  Star,
   Clock,
   Globe,
   Pause,
@@ -13,7 +16,7 @@ import {
   VolumeX,
   Zap,
 } from 'lucide-react';
-import type { AppStateSnapshotDto, PublicServerDto } from '../bridge/types';
+import type { AppStateSnapshotDto, BrowserGameInfoDto, PublicServerDto } from '../bridge/types';
 import { SpotlightCard } from '../components/SpotlightCard';
 import { CollapsibleSection, SpringSwitch, TactileSlider } from '../components/Controls';
 
@@ -26,11 +29,60 @@ interface CompanionViewProps {
   onIgniteLaunch: () => void;
 }
 
+type SortMode = 'ping-asc' | 'players-desc' | 'players-asc' | 'fps-desc';
+
+interface BrowsePage {
+  servers: PublicServerDto[];
+  nextCursor?: string | null;
+  gameInfo?: BrowserGameInfoDto | null;
+  flagIcons?: Record<string, string>;
+}
+
+function countryKey(code?: string | null) {
+  return code && /^[A-Za-z]{2}$/.test(code) ? code.toUpperCase() : 'UNKNOWN';
+}
+
+function CountryFlag({ countryCode, flagIcons }: { countryCode?: string | null; flagIcons: Record<string, string> }) {
+  const [failedFlagSrcs, setFailedFlagSrcs] = useState<Set<string>>(() => new Set());
+  const iso = countryKey(countryCode);
+  if (iso === 'UNKNOWN') return <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--ui-text-muted)]" />;
+
+  const src = flagIcons[iso] || `https://flagcdn.com/w40/${iso.toLowerCase()}.png`;
+  if (failedFlagSrcs.has(src)) {
+    return (
+      <span className="inline-flex h-3.5 min-w-5 shrink-0 items-center justify-center rounded-[2px] border border-white/15 bg-[var(--ui-surface)] px-1 font-mono-code text-[9px] font-bold text-[var(--ui-text-secondary)]">
+        {iso}
+      </span>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={iso}
+      className="h-3.5 w-5 shrink-0 rounded-[2px] border border-white/15 object-cover"
+      onError={() => setFailedFlagSrcs((prev) => new Set(prev).add(src))}
+    />
+  );
+}
+
+function GameCover({ url, name, small = false }: { url: string | null; name: string; small?: boolean }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  return (
+    <span className={`flex shrink-0 items-center justify-center overflow-hidden border border-[var(--ui-border)] bg-[var(--ui-accent-soft)] ${small ? 'h-5 w-5 rounded' : 'h-14 w-14 rounded-xl'}`}>
+      {url && url !== failed ? (
+        <img src={url} alt={name} className="h-full w-full object-cover" onError={() => setFailed(url)} />
+      ) : (
+        <Gamepad2 className={small ? 'h-3.5 w-3.5 text-[var(--ui-accent)]' : 'h-6 w-6 text-[var(--ui-accent)]'} />
+      )}
+    </span>
+  );
+}
+
 function parsePlaceId(raw: string): number {
   const trimmed = raw.trim();
-  if (/^\d+$/.test(trimmed)) return Number(trimmed);
   const match = trimmed.match(/(?:games|places)\/(\d+)/i) ?? trimmed.match(/placeId=(\d+)/i);
-  return match ? Number(match[1]) : 0;
+  const id = Number(/^\d+$/.test(trimmed) ? trimmed : match?.[1]);
+  return Number.isSafeInteger(id) && id > 0 ? id : 0;
 }
 
 export function CompanionView({
@@ -49,7 +101,56 @@ export function CompanionView({
     comp.snapshot.placeId || parsePlaceId(state.accounts.launchTargetInput) || state.accounts.savedTargets[0]?.placeId || ''
   );
   const [placeIdInput, setPlaceIdInput] = useState(initialPlaceId);
-  const [servers, setServers] = useState<PublicServerDto[]>(comp.publicServers);
+  const pid = parsePlaceId(placeIdInput);
+  const [servers, setServers] = useState<PublicServerDto[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [flagIcons, setFlagIcons] = useState<Record<string, string>>({});
+  const [activeBrowsePlaceId, setActiveBrowsePlaceId] = useState(0);
+  const [sortMode, setSortMode] = useState<SortMode>('ping-asc');
+  const [countryFilter, setCountryFilter] = useState('ALL');
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [isBrowsing, setIsBrowsing] = useState(false);
+  const [resolvedGameInfo, setResolvedGameInfo] = useState<BrowserGameInfoDto | null>(null);
+  const [isManagingGames, setIsManagingGames] = useState(false);
+  const [confirmDeleteGamePlaceId, setConfirmDeleteGamePlaceId] = useState<number | null>(null);
+  const [showTargets, setShowTargets] = useState(false);
+  const resolveSeqRef = useRef(0);
+  const browseSeqRef = useRef(0);
+  const savedGames = comp.savedBrowserGames ?? [];
+  const gameTargets = state.accounts.savedTargets.filter(
+    (target): target is typeof target & { placeId: number } => target.placeId != null && target.placeId > 0
+  );
+  const savedGame = savedGames.find((game) => game.placeId === pid);
+  const target = gameTargets.find((item) => item.placeId === pid);
+  const gameInfo = resolvedGameInfo?.placeId === pid ? resolvedGameInfo : null;
+  const activeGameName = gameInfo?.gameName || savedGame?.name || target?.gameName || target?.name ||
+    (pid ? `Place ${pid}` : isZh ? '輸入 PlaceId 或選擇遊戲' : 'Enter a PlaceId or choose a game');
+  const activeGameThumbnailUrl = gameInfo?.thumbnailUrl || savedGame?.thumbnailUrl || target?.thumbnailUrl || null;
+  const hasScan = pid > 0 && pid === activeBrowsePlaceId;
+  const busy = isBrowsing || isLoadingMore || comp.isLoadingServers;
+  const grid = viewMode === 'grid';
+
+  const countryCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const server of servers) {
+      const key = countryKey(server.countryCode);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [servers]);
+
+  const displayedServers = useMemo(() => {
+    const rows = servers.filter((s) => countryFilter === 'ALL' || countryKey(s.countryCode) === countryFilter);
+    return rows.sort((a, b) => {
+      switch (sortMode) {
+        case 'players-desc': return b.playing - a.playing;
+        case 'players-asc': return a.playing - b.playing;
+        case 'fps-desc': return (b.fps ?? -1) - (a.fps ?? -1);
+        case 'ping-asc': return (a.pingMs ?? Infinity) - (b.pingMs ?? Infinity);
+      }
+    });
+  }, [servers, countryFilter, sortMode]);
   const [hopMessage, setHopMessage] = useState('');
   const [timerLabel, setTimerLabel] = useState('');
   const [timerSeconds, setTimerSeconds] = useState(300);
@@ -59,16 +160,49 @@ export function CompanionView({
   const [commandBarHotkeyDraft, setCommandBarHotkeyDraft] = useState(comp.commandBarHotkey);
 
   useEffect(() => {
-    setServers(comp.publicServers);
-  }, [comp.publicServers]);
+    if (!savedGames.length) setIsManagingGames(false);
+    if (!isManagingGames || !savedGames.some((game) => game.placeId === confirmDeleteGamePlaceId)) {
+      setConfirmDeleteGamePlaceId(null);
+    }
+  }, [savedGames, isManagingGames, confirmDeleteGamePlaceId]);
 
   useEffect(() => {
-    const pid = comp.snapshot.placeId ?? 0;
-    if (!placeIdInput && pid > 0) {
-      setPlaceIdInput(String(pid));
-      if (!notePlaceId) setNotePlaceId(String(pid));
+    const seq = ++resolveSeqRef.current;
+    setHopMessage('');
+    if (!pid || resolvedGameInfo?.placeId === pid) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await onInvoke<{ gameInfo?: BrowserGameInfoDto | null }>('companion.games.resolve', { placeId: pid });
+        if (seq === resolveSeqRef.current && result?.gameInfo) setResolvedGameInfo(result.gameInfo);
+      } catch {
+        // The bridge reports errors. Keep the local preview available.
+      }
+    }, 400);
+    return () => {
+      window.clearTimeout(timer);
+      resolveSeqRef.current++;
+    };
+  }, [pid, onInvoke, resolvedGameInfo?.placeId]);
+
+  async function saveBrowserGame() {
+    const result = await onInvoke<{ saved: boolean }>('companion.games.save', {
+      placeId: pid, name: activeGameName, thumbnailUrl: activeGameThumbnailUrl,
+    });
+    if (result?.saved) onNotify?.(isZh ? '已收藏遊戲' : 'Game saved', 'success');
+  }
+
+  async function removeBrowserGame(placeId: number) {
+    const result = await onInvoke<{ removed: boolean }>('companion.games.remove', { placeId });
+    if (result?.removed) onNotify?.(isZh ? '已移除收藏遊戲' : 'Game removed', 'success');
+  }
+
+  useEffect(() => {
+    const current = comp.snapshot.placeId;
+    if (current && current > 0) {
+      setPlaceIdInput((value) => value || String(current));
+      setNotePlaceId((value) => value || String(current));
     }
-  }, [comp.snapshot.placeId, placeIdInput, notePlaceId]);
+  }, [comp.snapshot.placeId]);
 
   useEffect(() => {
     setHudHotkeyDraft(comp.hudHotkey);
@@ -87,15 +221,61 @@ export function CompanionView({
 
   const activeCornerPos = corners.find((c) => c.id === comp.hudCorner)?.pos ?? 'top-3 right-3';
 
-  const handleBrowse = async () => {
-    const pid = parsePlaceId(placeIdInput);
-    if (!pid || pid <= 0) {
+  const handleBrowse = async (overridePlaceId?: number) => {
+    const placeId = overridePlaceId ?? pid;
+    if (!placeId) {
       onNotify?.(isZh ? '請輸入有效的 PlaceId 或遊戲連結' : 'Please enter a valid Place ID or game URL.', 'warning');
       return;
     }
-    setPlaceIdInput(String(pid));
-    const res = await onInvoke<{ servers: PublicServerDto[] }>('companion.servers.browse', { placeId: pid });
-    if (res?.servers) setServers(res.servers);
+    const seq = ++browseSeqRef.current;
+    setPlaceIdInput(String(placeId));
+    setIsBrowsing(true);
+    setIsLoadingMore(false);
+    setHopMessage('');
+    try {
+      const page = await onInvoke<BrowsePage>('companion.servers.browse', { placeId, sortByPing: sortMode === 'ping-asc' });
+      if (seq !== browseSeqRef.current || !page?.servers) return;
+      setServers(page.servers);
+      setActiveBrowsePlaceId(placeId);
+      setFlagIcons(page.flagIcons ?? {});
+      setNextCursor(page.nextCursor ?? null);
+      if (page.gameInfo) setResolvedGameInfo(page.gameInfo);
+      setCountryFilter((filter) => page.servers.some((s) => countryKey(s.countryCode) === filter) ? filter : 'ALL');
+    } catch {
+      // The bridge reports errors. Preserve the last successful scan.
+    } finally {
+      if (seq === browseSeqRef.current) setIsBrowsing(false);
+    }
+  };
+
+  const switchGame = (placeId: number) => {
+    setCountryFilter('ALL');
+    setShowTargets(false);
+    setConfirmDeleteGamePlaceId(null);
+    void handleBrowse(placeId);
+  };
+
+  const handleLoadMore = async () => {
+    if (busy || !nextCursor || !hasScan) return;
+    const seq = browseSeqRef.current;
+    setIsLoadingMore(true);
+    try {
+      const page = await onInvoke<BrowsePage>('companion.servers.browse', {
+        placeId: activeBrowsePlaceId, cursor: nextCursor, append: true, sortByPing: sortMode === 'ping-asc',
+      });
+      if (seq !== browseSeqRef.current || !page?.servers) return;
+      setServers((previous) => {
+        const byJob = new Map(previous.map((server) => [server.jobId.toLowerCase(), server]));
+        for (const server of page.servers) byJob.set(server.jobId.toLowerCase(), server);
+        return Array.from(byJob.values());
+      });
+      setFlagIcons((previous) => ({ ...previous, ...page.flagIcons }));
+      setNextCursor(page.nextCursor ?? null);
+    } catch {
+      // Keep the cursor available for retry after a bridge error.
+    } finally {
+      if (seq === browseSeqRef.current) setIsLoadingMore(false);
+    }
   };
 
   const handleLowestPingHop = async () => {
@@ -306,16 +486,16 @@ export function CompanionView({
             />
             <button
               type="button"
-              disabled={comp.isLoadingServers}
+              disabled={busy}
               onClick={() => void handleBrowse()}
               className="ui-btn"
             >
               <Globe className="h-3.5 w-3.5" />
-              {comp.isLoadingServers ? (isZh ? '掃描中…' : 'Scanning…') : isZh ? '掃描伺服器' : 'Browse'}
+              {isBrowsing || comp.isLoadingServers ? (isZh ? '掃描中…' : 'Scanning…') : isZh ? '掃描伺服器' : 'Browse'}
             </button>
             <button
               type="button"
-              disabled={comp.isLoadingServers}
+              disabled={busy}
               onClick={() => void handleLowestPingHop()}
               className="ui-btn ui-btn-primary"
             >
@@ -324,6 +504,108 @@ export function CompanionView({
             </button>
           </div>
         </div>
+
+        <div className="mb-3 flex items-center gap-3 rounded-[var(--ui-radius-control)] border border-[var(--ui-border)] bg-[var(--ui-surface-elevated)] p-3">
+          <GameCover url={activeGameThumbnailUrl} name={activeGameName} />
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-bold text-[var(--ui-text)]" title={activeGameName}>{activeGameName}</div>
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--ui-text-muted)]">
+              <span className="font-mono-code">PlaceId: {pid || '—'}</span>
+              {hasScan && servers.length > 0 && (
+                <span className="rounded-full bg-[var(--ui-accent-soft)] px-2 py-0.5 text-[var(--ui-accent)]">
+                  {isZh ? `已掃描 ${servers.length} 台` : `${servers.length} scanned`}
+                </span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={!pid}
+            aria-pressed={!!savedGame}
+            className="ui-btn shrink-0 !text-xs"
+            onClick={() => savedGame ? void removeBrowserGame(pid) : void saveBrowserGame()}
+          >
+            {savedGame ? <Star className="h-3.5 w-3.5 fill-current text-[var(--ui-accent)]" /> : <Bookmark className="h-3.5 w-3.5" />}
+            {savedGame ? (isZh ? '已收藏' : 'Saved') : (isZh ? '收藏遊戲' : 'Save Game')}
+          </button>
+        </div>
+
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+          {savedGames.map((game) => (
+            <div
+              key={game.placeId}
+              className="inline-flex max-w-full items-center rounded-[var(--ui-radius-pill)] border"
+              style={{
+                borderColor: pid === game.placeId ? 'var(--ui-accent)' : 'var(--ui-border)',
+                background: pid === game.placeId ? 'var(--ui-accent-soft)' : 'var(--ui-surface-elevated)',
+              }}
+            >
+              <button
+                type="button"
+                className="flex min-w-0 cursor-pointer items-center gap-1.5 px-3 py-1 font-semibold text-[var(--ui-text)]"
+                onClick={() => switchGame(game.placeId)}
+                title={game.name}
+              >
+                <GameCover small url={game.thumbnailUrl} name={game.name} />
+                <span className="max-w-36 truncate">{game.name}</span>
+              </button>
+              {isManagingGames && (confirmDeleteGamePlaceId === game.placeId ? (
+                <div className="flex shrink-0 items-center gap-1.5 px-1">
+                  <button
+                    type="button"
+                    className="ui-btn !border-[var(--ui-danger)] !px-2.5 !py-1 !text-xs !text-[var(--ui-danger)]"
+                    onClick={() => {
+                      setConfirmDeleteGamePlaceId(null);
+                      void removeBrowserGame(game.placeId);
+                    }}
+                  >
+                    {isZh ? '確認刪除' : 'Confirm'}
+                  </button>
+                  <button type="button" className="ui-btn !px-2 !py-1 !text-xs" onClick={() => setConfirmDeleteGamePlaceId(null)}>
+                    {isZh ? '取消' : 'Cancel'}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  title={isZh ? '移除遊戲' : 'Remove game'}
+                  className="ml-1 shrink-0 cursor-pointer border-l border-[var(--ui-border)] py-1 pl-1.5 pr-2 text-[var(--ui-text-muted)] hover:text-[var(--ui-danger)]"
+                  onClick={() => setConfirmDeleteGamePlaceId(game.placeId)}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              ))}
+            </div>
+          ))}
+          {savedGames.length > 0 && (
+            <button
+              type="button"
+              className={`ui-btn !px-2 !py-1 !text-xs ${isManagingGames ? 'ui-btn-primary' : ''}`}
+              onClick={() => {
+                setConfirmDeleteGamePlaceId(null);
+                setIsManagingGames(!isManagingGames);
+              }}
+            >
+              {isManagingGames ? (isZh ? '完成' : 'Done') : (isZh ? '管理' : 'Manage')}
+            </button>
+          )}
+          {gameTargets.length > 0 && (
+            <button type="button" className="ui-btn !px-2 !py-1 !text-xs" aria-expanded={showTargets} onClick={() => setShowTargets(!showTargets)}>
+              {isZh ? '從常用目標匯入' : 'From Saved Targets'}
+            </button>
+          )}
+        </div>
+        {showTargets && gameTargets.length > 0 && (
+          <div className="mb-3 grid max-h-40 gap-1 overflow-y-auto sm:grid-cols-2">
+            {gameTargets.map((item) => (
+              <button key={item.id} type="button" className="ui-btn min-w-0 !justify-start !text-xs" onClick={() => switchGame(item.placeId)}>
+                <GameCover small url={item.thumbnailUrl} name={item.name} />
+                <span className="truncate">{item.name}</span>
+                <span className="ml-auto font-mono-code text-[var(--ui-text-muted)]">PlaceId: {item.placeId}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {hopMessage && (
           <div
@@ -335,79 +617,103 @@ export function CompanionView({
           </div>
         )}
 
-        <div className="grid gap-2.5 md:grid-cols-3">
-          {servers.slice(0, 6).map((srv) => {
-            const fillPct = srv.maxPlayers > 0 ? Math.min(100, Math.round((srv.playing / srv.maxPlayers) * 100)) : 0;
-            return (
-              <div
-                key={srv.jobId}
-                className="flex flex-col justify-between gap-2.5 border p-3.5"
-                style={{
-                  borderRadius: 'var(--ui-radius-control)',
-                  background: 'var(--ui-surface-elevated)',
-                  borderColor: 'var(--ui-border)',
-                }}
+        {hasScan && servers.length > 0 && (
+          <>
+            <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+              <select
+                aria-label={isZh ? '排序' : 'Sort servers'}
+                className="ui-input !w-auto !py-1 !text-xs"
+                value={sortMode}
+                onChange={(e) => setSortMode(e.target.value as SortMode)}
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-[var(--ui-text)]">{srv.region || 'Global'}</span>
-                  <span
-                    className="font-mono-code text-xs font-bold"
-                    style={{
-                      color:
-                        (srv.pingMs ?? 999) < 60
-                          ? 'var(--ui-success)'
-                          : (srv.pingMs ?? 999) < 120
-                          ? 'var(--ui-warning)'
-                          : 'var(--ui-danger)',
-                    }}
-                  >
-                    {srv.pingMs != null ? `${srv.pingMs} ms` : 'N/A'}
-                  </span>
-                </div>
-                <div className="space-y-1">
-                  <div className="flex justify-between font-mono-code text-[11px] text-[var(--ui-text-muted)]">
-                    <span>
-                      {srv.playing} / {srv.maxPlayers}
-                    </span>
-                    {srv.fps != null && <span>{srv.fps.toFixed(1)} FPS</span>}
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/25">
-                    <div
-                      className="h-full rounded-full"
-                      style={{
-                        width: `${fillPct}%`,
-                        background: 'linear-gradient(90deg, var(--ui-accent), var(--ui-accent-2))',
-                      }}
-                    />
-                  </div>
-                </div>
+                <option value="ping-asc">{isZh ? 'Ping 低到高' : 'Ping low to high'}</option>
+                <option value="players-desc">{isZh ? '人數多到少' : 'Most players'}</option>
+                <option value="players-asc">{isZh ? '人數少到多' : 'Fewest players'}</option>
+                <option value="fps-desc">{isZh ? 'FPS 高到低' : 'Highest FPS'}</option>
+              </select>
+              <select
+                aria-label={isZh ? '地區' : 'Country'}
+                className="ui-input !w-auto !py-1 !text-xs"
+                value={countryFilter}
+                onChange={(e) => setCountryFilter(e.target.value)}
+              >
+                <option value="ALL">{isZh ? '全部地區' : 'All countries'}</option>
+                {[...countryCounts.keys()].filter((key) => key !== 'UNKNOWN').sort().map((key) => (
+                  <option key={key} value={key}>{key} ({countryCounts.get(key)})</option>
+                ))}
+                {countryCounts.has('UNKNOWN') && (
+                  <option value="UNKNOWN">{isZh ? '全球 / 未知' : 'Global / Unknown'} ({countryCounts.get('UNKNOWN')})</option>
+                )}
+              </select>
+              {(['list', 'grid'] as const).map((mode) => (
                 <button
+                  key={mode}
                   type="button"
-                  onClick={async () => {
-                    const pid = parsePlaceId(placeIdInput);
-                    if (!pid) {
-                      onNotify?.(isZh ? '請輸入有效的 PlaceId' : 'Invalid PlaceId', 'warning');
-                      return;
-                    }
-                    onIgniteLaunch();
-                    const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.target', {
-                      targetInput: String(pid),
-                      jobId: srv.jobId,
-                      replaceExisting: true,
-                    });
-                    if (res?.launched === false && res.error) {
-                      onNotify?.(res.error, 'error');
-                    }
-                  }}
-                  className="ui-btn !py-1.5 !text-xs"
+                  aria-pressed={viewMode === mode}
+                  className={`ui-btn !px-2 !py-1 !text-xs ${viewMode === mode ? 'ui-btn-primary' : ''}`}
+                  onClick={() => setViewMode(mode)}
                 >
-                  <Play className="h-3 w-3" />
-                  {isZh ? '跳服加入' : 'Hop & Join'}
+                  {mode === 'list' ? (isZh ? '列表' : 'List') : (isZh ? '網格' : 'Grid')}
                 </button>
-              </div>
-            );
-          })}
-        </div>
+              ))}
+              <span className="ml-auto text-[var(--ui-text-muted)]">
+                {isZh ? '顯示' : 'Showing'} {displayedServers.length} / {servers.length}
+              </span>
+            </div>
+            <div className={`max-h-[380px] overflow-y-auto pr-1 ${grid ? 'grid gap-2 md:grid-cols-3' : 'space-y-1.5'}`}>
+              {displayedServers.map((srv) => {
+                const fillPct = srv.maxPlayers > 0 ? Math.min(100, (srv.playing / srv.maxPlayers) * 100) : 0;
+                const iso = countryKey(srv.countryCode);
+                const region = srv.region || (iso === 'UNKNOWN' ? (isZh ? '全球' : 'Global') : iso);
+                const pingColor = srv.pingMs == null ? 'var(--ui-text-muted)' : srv.pingMs < 60
+                  ? 'var(--ui-success)' : srv.pingMs < 120 ? 'var(--ui-warning)' : 'var(--ui-danger)';
+                return (
+                  <div
+                    key={srv.jobId}
+                    className={`flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--ui-radius-control)] border border-[var(--ui-border)] bg-[var(--ui-surface-elevated)] px-3 py-2 text-xs ${grid ? 'content-between' : ''}`}
+                  >
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5 font-bold text-[var(--ui-text)]">
+                      <CountryFlag countryCode={srv.countryCode} flagIcons={flagIcons} />
+                      <span className="truncate" title={region}>{region}</span>
+                    </span>
+                    <span className={`w-16 text-right font-mono-code font-bold ${grid ? '' : 'order-3'}`} style={{ color: pingColor }}>
+                      {srv.pingMs == null ? '—' : `${srv.pingMs} ms`}
+                    </span>
+                    <div className={`flex items-center gap-3 font-mono-code text-[11px] text-[var(--ui-text-secondary)] ${grid ? 'w-full' : 'w-52'}`}>
+                      <span>{srv.playing}/{srv.maxPlayers}</span>
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--ui-border)]">
+                        <div className="h-full rounded-full bg-[var(--ui-accent)]" style={{ width: `${fillPct}%` }} />
+                      </div>
+                      <span className="w-16 text-right">{srv.fps?.toFixed(1) ?? '—'} FPS</span>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ui-btn order-last !py-1 !text-xs ${grid ? 'w-full' : ''}`}
+                      onClick={async () => {
+                        onIgniteLaunch();
+                        const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.target', {
+                          targetInput: String(activeBrowsePlaceId), jobId: srv.jobId, replaceExisting: true,
+                        });
+                        if (res?.launched === false && res.error) onNotify?.(res.error, 'error');
+                      }}
+                    >
+                      <Play className="h-3 w-3" />
+                      {isZh ? '跳服加入' : 'Hop & Join'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+        {hasScan && !servers.length && !busy && (
+          <p className="text-xs text-[var(--ui-text-muted)]">{isZh ? '找不到可加入的伺服器' : 'No joinable servers found.'}</p>
+        )}
+        {hasScan && nextCursor && (
+          <button type="button" className="ui-btn mt-2 w-full !text-xs" disabled={busy} onClick={() => void handleLoadMore()}>
+            {isLoadingMore ? (isZh ? '載入中…' : 'Loading…') : (isZh ? '載入更多伺服器' : 'Load More Servers')}
+          </button>
+        )}
       </SpotlightCard>
 
       {/* Timers & Place Notes + Recent Session History */}

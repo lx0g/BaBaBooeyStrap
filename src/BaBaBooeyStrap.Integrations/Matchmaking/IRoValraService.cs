@@ -29,7 +29,8 @@ public sealed record ServerBrowserQuery(
     bool ExcludeFullGames = true,
     bool SortByPing = false,
     ServerBrowserSortOrder SortOrder = ServerBrowserSortOrder.Desc,
-    string? Cursor = null);
+    string? Cursor = null,
+    bool EnrichRegions = false);
 
 public sealed record PublicServerBrowserEntry(
     string Id,
@@ -37,7 +38,8 @@ public sealed record PublicServerBrowserEntry(
     int MaxPlayers,
     int? PingMs,
     double? Fps,
-    string? RegionCode = null)
+    string? RegionCode = null,
+    string? CountryCode = null)
 {
     public int AvailableSlots => Math.Max(0, MaxPlayers - Playing);
 }

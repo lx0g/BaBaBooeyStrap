@@ -44,7 +44,7 @@ public sealed class AppBootstrapDto
     public Dictionary<string, string> EnStrings { get; set; } = new();
     public Dictionary<string, string> ZhStrings { get; set; } = new();
     public bool NeedsOnboarding { get; set; }
-    public string AppVersion { get; set; } = "2.0.2";
+    public string AppVersion { get; set; } = "2.1.0";
     public string RuntimeInfo { get; set; } = string.Empty;
     public UiPathsDto Paths { get; set; } = new();
     public List<MonitorDto> Monitors { get; set; } = [];
@@ -421,6 +421,7 @@ public sealed class CompanionStateDto
     public CompanionHudSnapshotDto Snapshot { get; set; } = new();
     public List<SessionTimerDto> Timers { get; set; } = [];
     public List<SessionHistoryDto> RecentSessions { get; set; } = [];
+    public List<SavedBrowserGameDto> SavedBrowserGames { get; set; } = [];
     public List<PublicServerDto> PublicServers { get; set; } = [];
     public bool IsLoadingServers { get; set; }
     public string StatusMessage { get; set; } = string.Empty;
@@ -464,8 +465,24 @@ public sealed class SessionHistoryDto
     public string? Duration { get; set; }
 }
 
+public sealed class SavedBrowserGameDto
+{
+    public long PlaceId { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? ThumbnailUrl { get; set; }
+}
+
+public sealed class BrowserGameInfoDto
+{
+    public long PlaceId { get; set; }
+    public long UniverseId { get; set; }
+    public string GameName { get; set; } = string.Empty;
+    public string? ThumbnailUrl { get; set; }
+}
+
 public sealed class PublicServerDto
 {
+    public string? CountryCode { get; set; }
     public string JobId { get; set; } = string.Empty;
     public int Playing { get; set; }
     public int MaxPlayers { get; set; }

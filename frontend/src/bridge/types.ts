@@ -165,7 +165,21 @@ export interface SessionHistoryDto {
   duration: string | null;
 }
 
+export interface SavedBrowserGameDto {
+  placeId: number;
+  name: string;
+  thumbnailUrl: string | null;
+}
+
+export interface BrowserGameInfoDto {
+  placeId: number;
+  universeId: number;
+  gameName: string;
+  thumbnailUrl: string | null;
+}
+
 export interface PublicServerDto {
+  countryCode?: string | null;
   jobId: string;
   playing: number;
   maxPlayers: number;
@@ -356,6 +370,7 @@ export interface AppStateSnapshotDto {
     timers: SessionTimerDto[];
     recentSessions: SessionHistoryDto[];
     publicServers: PublicServerDto[];
+    savedBrowserGames: SavedBrowserGameDto[];
     isLoadingServers: boolean;
     statusMessage: string;
   };

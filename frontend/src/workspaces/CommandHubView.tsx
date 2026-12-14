@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Activity,
@@ -50,6 +50,14 @@ export function CommandHubView({
   const [targetName, setTargetName] = useState('');
   const [targetInput, setTargetInput] = useState('');
   const [targetJobId, setTargetJobId] = useState('');
+  const [isManagingTargets, setIsManagingTargets] = useState(false);
+  const [confirmDeleteTargetId, setConfirmDeleteTargetId] = useState<string | null>(null);
+  // Unrelated bridge snapshots also recreate the targets array.
+  const targetsKey = JSON.stringify(state.accounts.savedTargets);
+  useEffect(() => {
+    setConfirmDeleteTargetId(null);
+    if (!state.accounts.savedTargets.length) setIsManagingTargets(false);
+  }, [targetsKey, state.accounts.savedTargets.length]);
 
   const primaryAcc = state.accounts.items.find((a) => a.isPrimary) ?? state.accounts.items[0];
   const running = state.multiInstance.runningInstances;
@@ -348,15 +356,27 @@ export function CommandHubView({
       {/* Bento Row: Saved Targets + Account Quick Switch */}
       <div className="grid gap-4 lg:grid-cols-12">
         <SpotlightCard skin={skin} intensity={intensity} delay={0.08} className="p-5 lg:col-span-7">
-          <div className="mb-3.5 flex items-center justify-between gap-2">
-            <div>
+          <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex-1">
               <h3 className="font-display text-base font-bold text-[var(--ui-text)]">
                 {isZh ? '常用啟動目標' : 'Saved Launch Targets'}
               </h3>
               <p className="text-xs text-[var(--ui-text-muted)]">
-                {isZh ? '點擊目標直接以當前主帳號或選定帳號進場' : 'One-click join with your active account'}
+                {isManagingTargets ? (isZh ? '選擇要刪除的目標' : 'Choose a target to remove') : isZh ? '點擊目標直接以當前主帳號或選定帳號進場' : 'One-click join with your active account'}
               </p>
             </div>
+            {state.accounts.savedTargets.length > 0 && (
+              <button
+                type="button"
+                className={`ui-btn !px-3 !py-1 !text-xs ${isManagingTargets ? 'ui-btn-primary' : ''}`}
+                onClick={() => {
+                  setConfirmDeleteTargetId(null);
+                  setIsManagingTargets(!isManagingTargets);
+                }}
+              >
+                {isManagingTargets ? (isZh ? '完成' : 'Done') : (isZh ? '管理' : 'Manage')}
+              </button>
+            )}
             <button type="button" onClick={() => setAddTargetOpen(true)} className="ui-btn !px-3 !py-1.5 !text-xs">
               <Plus className="h-3.5 w-3.5" />
               {isZh ? '新增目標' : 'Add Target'}
@@ -375,7 +395,7 @@ export function CommandHubView({
               {state.accounts.savedTargets.map((tgt) => (
                 <div
                   key={tgt.id}
-                  onClick={async () => {
+                  onClick={isManagingTargets ? undefined : async () => {
                     onIgniteLaunch();
                     const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.target', {
                       targetInput: tgt.targetInput,
@@ -383,7 +403,7 @@ export function CommandHubView({
                     });
                     handleLaunchResponse(res);
                   }}
-                  className="group flex cursor-pointer items-center justify-between gap-2 border p-3.5 transition-all hover:border-[var(--ui-accent)]"
+                  className={`group flex items-center justify-between gap-2 border p-3.5 transition-all ${isManagingTargets ? 'flex-wrap' : 'cursor-pointer hover:border-[var(--ui-accent)]'}`}
                   style={{
                     borderRadius: 'var(--ui-radius-control)',
                     background: 'var(--ui-surface-elevated)',
@@ -396,18 +416,33 @@ export function CommandHubView({
                       {tgt.targetInput}
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  {isManagingTargets && (confirmDeleteTargetId === tgt.id ? (
+                    <div className="flex shrink-0 items-center gap-1.5 px-1">
+                      <button
+                        type="button"
+                        className="ui-btn !border-rose-500/70 !bg-rose-500/20 !px-2.5 !py-1 !text-xs !text-rose-300"
+                        onClick={() => {
+                          setConfirmDeleteTargetId(null);
+                          void onInvoke('targets.remove', { targetId: tgt.id });
+                        }}
+                      >
+                        {isZh ? '確認刪除' : 'Confirm'}
+                      </button>
+                      <button type="button" className="ui-btn !px-2 !py-1 !text-xs" onClick={() => setConfirmDeleteTargetId(null)}>
+                        {isZh ? '取消' : 'Cancel'}
+                      </button>
+                    </div>
+                  ) : (
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onInvoke('targets.remove', { targetId: tgt.id });
-                      }}
-                      className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--ui-text-muted)] opacity-0 transition-opacity hover:bg-[var(--ui-danger)]/15 hover:text-[var(--ui-danger)] group-hover:opacity-100"
                       title={isZh ? '刪除目標' : 'Remove target'}
+                      className="ml-1 shrink-0 cursor-pointer border-l border-[var(--ui-border)] py-1 pl-1.5 pr-2 text-[var(--ui-text-muted)] hover:text-[var(--ui-danger)]"
+                      onClick={() => setConfirmDeleteTargetId(tgt.id)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
+                  ))}
+                  {!isManagingTargets && (
                     <span
                       className="flex h-8 w-8 shrink-0 items-center justify-center transition-transform group-hover:scale-110"
                       style={{
@@ -418,7 +453,7 @@ export function CommandHubView({
                     >
                       <Play className="h-3.5 w-3.5 fill-current" />
                     </span>
-                  </div>
+                  )}
                 </div>
               ))}
             </div>

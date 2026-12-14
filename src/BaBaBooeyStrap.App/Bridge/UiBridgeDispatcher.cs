@@ -987,14 +987,78 @@ public sealed class UiBridgeDispatcher : IDisposable
                 }
                 return new { played = false, audioDataUrl = (string?)null };
 
+            case "companion.games.resolve":
+            {
+                long placeId = RequirePlaceId(parameters);
+                var info = await _vm.Companion.ResolveGameInfoAsync(placeId, ct).ConfigureAwait(true);
+                return new { gameInfo = MapBrowserGameInfo(info) };
+            }
+
+            case "companion.games.save":
+            {
+                long placeId = RequirePlaceId(parameters);
+                string? name = GetString(parameters, "name");
+                string? thumbnailUrl = GetString(parameters, "thumbnailUrl");
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(thumbnailUrl))
+                {
+                    var info = await _vm.Companion.ResolveGameInfoAsync(placeId, ct).ConfigureAwait(true);
+                    if (string.IsNullOrWhiteSpace(name)) name = info?.Name;
+                    if (string.IsNullOrWhiteSpace(thumbnailUrl)) thumbnailUrl = info?.ThumbnailUrl;
+                }
+
+                ct.ThrowIfCancellationRequested();
+                var saved = _vm.Companion.SaveBrowserGame(placeId, name, thumbnailUrl);
+                _vm.SaveSettings(_settingsManager, applyFastFlagPresets: false);
+                return new { saved = true, game = MapSavedBrowserGame(saved), state = BuildStateSnapshot() };
+            }
+
+            case "companion.games.remove":
+            {
+                long placeId = RequirePlaceId(parameters);
+                ct.ThrowIfCancellationRequested();
+                bool removed = _vm.Companion.RemoveBrowserGame(placeId);
+                if (removed) _vm.SaveSettings(_settingsManager, applyFastFlagPresets: false);
+                return new { removed, state = BuildStateSnapshot() };
+            }
+
             case "companion.servers.browse":
             {
-                long placeId = GetLong(parameters, "placeId") ?? 0;
-                if (placeId <= 0) throw new ArgumentException("Valid PlaceId is required.");
-                var page = await _vm.Companion.BrowsePublicServersAsync(placeId, ct: ct).ConfigureAwait(true);
+                long placeId = RequirePlaceId(parameters);
+                string? cursor = GetString(parameters, "cursor");
+                bool append = GetBool(parameters, "append") ?? false;
+                bool sortByPing = GetBool(parameters, "sortByPing") ?? false;
+                var query = new ServerBrowserQuery(
+                    LimitPerPage: 100, MaxPages: string.IsNullOrWhiteSpace(cursor) ? 2 : 1,
+                    MinAvailableSlots: 1, ExcludeFullGames: true, SortByPing: sortByPing,
+                    Cursor: cursor, EnrichRegions: true);
+                var pageTask = _vm.Companion.BrowsePublicServersAsync(placeId, query, append, ct);
+                var infoTask = _vm.Companion.ResolveGameInfoAsync(placeId, ct);
+                await Task.WhenAll(pageTask, infoTask).ConfigureAwait(true);
+                var page = await pageTask.ConfigureAwait(true);
+                var gameInfo = await infoTask.ConfigureAwait(true);
+                var flagIcons = await GetBrowserFlagsAsync(page.Servers, ct).ConfigureAwait(true);
+
+                ct.ThrowIfCancellationRequested();
+                var saved = _vm.Companion.GetSavedBrowserGames().FirstOrDefault(g => g.PlaceId == placeId);
+                if (saved != null && gameInfo != null)
+                {
+                    string? name = gameInfo.Name.Trim();
+                    if (name == $"Place {placeId}") name = null;
+                    string? thumbnail = gameInfo.ThumbnailUrl?.Trim();
+                    if ((!string.IsNullOrWhiteSpace(name) && name != saved.Name) ||
+                        (!string.IsNullOrWhiteSpace(thumbnail) && thumbnail != saved.ThumbnailUrl))
+                    {
+                        _vm.Companion.SaveBrowserGame(placeId, name, thumbnail);
+                        _vm.SaveSettings(_settingsManager, applyFastFlagPresets: false);
+                    }
+                }
+
                 return new
                 {
                     servers = page.Servers.Select(MapPublicServer).ToList(),
+                    nextCursor = page.NextCursor,
+                    gameInfo = MapBrowserGameInfo(gameInfo),
+                    flagIcons,
                     state = BuildStateSnapshot()
                 };
             }
@@ -2338,6 +2402,7 @@ public sealed class UiBridgeDispatcher : IDisposable
                     EndedAtUtc = s.EndedAtUtc?.ToLocalTime().ToString("g"),
                     Duration = s.EndedAtUtc.HasValue ? (s.EndedAtUtc.Value - s.StartedAtUtc).ToString(@"hh\:mm\:ss") : null
                 }).ToList(),
+                SavedBrowserGames = _vm.Companion.GetSavedBrowserGames().Select(MapSavedBrowserGame).ToList(),
                 PublicServers = _vm.Companion.PublicServers.Select(MapPublicServer).ToList(),
                 IsLoadingServers = _vm.Companion.IsLoadingServers,
                 StatusMessage = _vm.Companion.StatusMessage
@@ -2666,6 +2731,53 @@ public sealed class UiBridgeDispatcher : IDisposable
         IsEcoQoS = s.IsEcoQoS
     };
 
+    private static long RequirePlaceId(JsonElement? parameters)
+    {
+        long placeId = GetLong(parameters, "placeId") ?? 0;
+        return placeId > 0 ? placeId : throw new ArgumentException("Valid PlaceId is required.");
+    }
+
+    private static SavedBrowserGameDto MapSavedBrowserGame(SavedBrowserGame game) => new()
+    {
+        PlaceId = game.PlaceId,
+        Name = game.Name,
+        ThumbnailUrl = game.ThumbnailUrl
+    };
+
+    private static BrowserGameInfoDto? MapBrowserGameInfo(RobloxGameInfo? info) => info == null ? null : new()
+    {
+        PlaceId = info.PlaceId,
+        UniverseId = info.UniverseId,
+        GameName = info.Name,
+        ThumbnailUrl = info.ThumbnailUrl
+    };
+
+    private static async Task<Dictionary<string, string>> GetBrowserFlagsAsync(
+        IReadOnlyList<PublicServerBrowserEntry> servers, CancellationToken ct)
+    {
+        using var flagCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        flagCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+        var codes = servers.Select(s => s.CountryCode)
+            .Where(code => code is { Length: 2 } && char.IsAsciiLetter(code[0]) && char.IsAsciiLetter(code[1]))
+            .Select(code => code!.ToUpperInvariant())
+            .Distinct(StringComparer.Ordinal);
+        var flags = await Task.WhenAll(codes.Select(async iso =>
+        {
+            try
+            {
+                var bytes = await FlagImageService.GetFlagPngBytesAsync(iso, flagCts.Token).ConfigureAwait(false);
+                return (iso, bytes);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                return (iso, bytes: (byte[]?)null);
+            }
+        })).ConfigureAwait(false);
+
+        return flags.Where(f => f.bytes is { Length: > 0 })
+            .ToDictionary(f => f.iso, f => "data:image/png;base64," + Convert.ToBase64String(f.bytes!));
+    }
+
     private static PublicServerDto MapPublicServer(PublicServerBrowserEntry s) => new()
     {
         JobId = s.Id,
@@ -2673,7 +2785,8 @@ public sealed class UiBridgeDispatcher : IDisposable
         MaxPlayers = s.MaxPlayers,
         PingMs = s.PingMs,
         Fps = s.Fps,
-        Region = s.RegionCode
+        Region = s.RegionCode,
+        CountryCode = s.CountryCode
     };
 
     private static string? GetString(JsonElement? el, string name) =>

@@ -550,7 +550,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
             try
             {
                 using var thumbReq = CreateAnonymousGetRequest(
-                    $"https://thumbnails.roblox.com/v1/games/icons?universeIds={universeId.Value}&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false");
+                    $"https://thumbnails.roblox.com/v1/games/icons?universeIds={universeId.Value}&returnPolicy=PlaceHolder&size=256x256&format=Png&isCircular=false");
                 using var thumbRes = await _httpClient.SendAsync(thumbReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (thumbRes.IsSuccessStatusCode)
                 {

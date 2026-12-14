@@ -56,6 +56,14 @@ export function AccountsView({
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [isManagingTargets, setIsManagingTargets] = useState(false);
+  const [confirmDeleteTargetId, setConfirmDeleteTargetId] = useState<string | null>(null);
+  // Unrelated bridge snapshots also recreate the targets array.
+  const targetsKey = JSON.stringify(state.accounts.savedTargets);
+  useEffect(() => {
+    setConfirmDeleteTargetId(null);
+    if (!state.accounts.savedTargets.length) setIsManagingTargets(false);
+  }, [targetsKey, state.accounts.savedTargets.length]);
 
   // Integrated Join Target state synced with backend
   const [targetInputDraft, setTargetInputDraft] = useState(state.accounts.launchTargetInput);
@@ -332,7 +340,7 @@ export function AccountsView({
               return (
                 <div
                   key={tgt.id}
-                  className="inline-flex items-center gap-1 border pl-2.5 pr-1.5 py-1 text-xs"
+                  className="inline-flex items-center max-w-full border text-xs"
                   style={{
                     borderRadius: 'var(--ui-radius-pill)',
                     borderColor: active ? 'var(--ui-accent)' : 'var(--ui-border)',
@@ -342,21 +350,49 @@ export function AccountsView({
                   <button
                     type="button"
                     onClick={() => void onInvoke('targets.setActive', { targetId: tgt.id })}
-                    className="cursor-pointer font-semibold text-[var(--ui-text)] hover:text-[var(--ui-accent)]"
+                    className="truncate cursor-pointer px-3 py-1 font-semibold text-[var(--ui-text)] hover:text-[var(--ui-accent)]"
                   >
                     {tgt.name}
                   </button>
-                  <button
-                    type="button"
-                    title={isZh ? '刪除已存目標' : 'Delete Target'}
-                    onClick={() => void onInvoke('targets.remove', { targetId: tgt.id })}
-                    className="cursor-pointer p-0.5 text-[var(--ui-text-muted)] hover:text-rose-400"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
+                  {isManagingTargets && (confirmDeleteTargetId === tgt.id ? (
+                    <div className="flex shrink-0 items-center gap-1.5 px-1">
+                      <button
+                        type="button"
+                        className="ui-btn !border-rose-500/70 !bg-rose-500/20 !px-2.5 !py-1 !text-xs !text-rose-300"
+                        onClick={() => {
+                          setConfirmDeleteTargetId(null);
+                          void onInvoke('targets.remove', { targetId: tgt.id });
+                        }}
+                      >
+                        {isZh ? '確認刪除' : 'Confirm'}
+                      </button>
+                      <button type="button" className="ui-btn !px-2 !py-1 !text-xs" onClick={() => setConfirmDeleteTargetId(null)}>
+                        {isZh ? '取消' : 'Cancel'}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      title={isZh ? '刪除目標' : 'Remove target'}
+                      className="ml-1 shrink-0 cursor-pointer border-l border-[var(--ui-border)] py-1 pl-1.5 pr-2 text-[var(--ui-text-muted)] hover:text-[var(--ui-danger)]"
+                      onClick={() => setConfirmDeleteTargetId(tgt.id)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  ))}
                 </div>
               );
             })}
+            <button
+              type="button"
+              className={`ui-btn !px-3 !py-1 !text-xs ${isManagingTargets ? 'ui-btn-primary' : ''}`}
+              onClick={() => {
+                setConfirmDeleteTargetId(null);
+                setIsManagingTargets(!isManagingTargets);
+              }}
+            >
+              {isManagingTargets ? (isZh ? '完成' : 'Done') : (isZh ? '管理' : 'Manage')}
+            </button>
           </div>
         )}
 

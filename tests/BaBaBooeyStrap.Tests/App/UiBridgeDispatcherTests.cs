@@ -10,6 +10,7 @@ using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Integrations.Companion;
+using BaBaBooeyStrap.Integrations.Matchmaking;
 using BaBaBooeyStrap.Integrations.Window;
 using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using FluentAssertions;
@@ -25,7 +26,8 @@ public sealed class UiBridgeDispatcherTests : IDisposable
     }
 
     private static (MainWindowViewModel Vm, SettingsStore SettingsStore, JsonManager<State> StateMgr, UiBridgeDispatcher Bridge)
-        CreateBridgeHarness(TestSandboxPaths sandbox, Func<bool>? needsOnboarding = null, Action? onUiReady = null, Action<string, string, int?, long?, string?>? onCompleteOnboarding = null)
+        CreateBridgeHarness(TestSandboxPaths sandbox, Func<bool>? needsOnboarding = null, Action? onUiReady = null, Action<string, string, int?, long?, string?>? onCompleteOnboarding = null,
+            IRobloxAuthService? authService = null, IRoValraService? roValraService = null)
     {
         var settingsStore = new SettingsStore(sandbox.SettingsFile);
         settingsStore.Load();
@@ -36,6 +38,8 @@ public sealed class UiBridgeDispatcherTests : IDisposable
             paths: sandbox,
             stateManager: stateMgr,
             settingsManager: settingsStore,
+            authService: authService,
+            roValraService: roValraService,
             sessionTimerService: timers,
             loadSynchronously: false);
 
@@ -77,6 +81,114 @@ public sealed class UiBridgeDispatcherTests : IDisposable
     public void WebUiSource_RequiresExactOrigin(string? source, bool allowed)
     {
         MainWindow.IsWebUiSource(source).Should().Be(allowed);
+    }
+
+    [Fact]
+    public async Task BrowserGames_SaveAndRemovePersistAndUpdateState()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var (vm, store, _, bridge) = CreateBridgeHarness(sandbox, authService: new BrowserAuthService());
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+        var result = await InvokeAsync(bridge, "companion.games.save", new { placeId = 1818, name = "  Favorite  " });
+        result.GetProperty("saved").GetBoolean().Should().BeTrue();
+        result.GetProperty("game").GetProperty("thumbnailUrl").GetString().Should().Be(BrowserAuthService.Thumbnail);
+        store.Prop.Companion.SavedBrowserGames.Should().ContainSingle().Which.Name.Should().Be("Favorite");
+        var disk = new SettingsStore(sandbox.SettingsFile);
+        disk.Load();
+        disk.Prop.Companion.SavedBrowserGames.Should().ContainSingle().Which.PlaceId.Should().Be(1818);
+        var state = await InvokeAsync(bridge, "app.getState");
+        state.GetProperty("companion").GetProperty("savedBrowserGames")[0].GetProperty("name").GetString().Should().Be("Favorite");
+
+        var removed = await InvokeAsync(bridge, "companion.games.remove", new { placeId = 1818 });
+        removed.GetProperty("removed").GetBoolean().Should().BeTrue();
+        store.Prop.Companion.SavedBrowserGames.Should().BeEmpty();
+        disk.Load();
+        disk.Prop.Companion.SavedBrowserGames.Should().BeEmpty();
+        state = await InvokeAsync(bridge, "app.getState");
+        state.GetProperty("companion").GetProperty("savedBrowserGames").GetArrayLength().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task BrowserGames_ResolveCachesGameInfo()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var auth = new BrowserAuthService();
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox, authService: auth);
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+        var result = await InvokeAsync(bridge, "companion.games.resolve", new { placeId = 1818 });
+        var info = result.GetProperty("gameInfo");
+        info.GetProperty("gameName").GetString().Should().Be("Test Game");
+        info.GetProperty("thumbnailUrl").GetString().Should().Be(BrowserAuthService.Thumbnail);
+        info.GetProperty("universeId").GetInt64().Should().Be(42);
+        await InvokeAsync(bridge, "companion.games.resolve", new { placeId = 1818 });
+        auth.Calls.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Browser_ReturnsFlagsGameAndCursorAndAppendsDistinctServers()
+    {
+        using var sandbox = new TestSandboxPaths();
+        using var scope = new GlobalPathsScope(sandbox);
+        const string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        string flags = Directory.CreateDirectory(Path.Combine(sandbox.Base, "Cache", "Flags")).FullName;
+        await File.WriteAllBytesAsync(Path.Combine(flags, "li.png"), Convert.FromBase64String(png));
+        var service = new BrowserServerService();
+        var (vm, store, _, bridge) = CreateBridgeHarness(sandbox, authService: new BrowserAuthService(), roValraService: service);
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+        vm.Companion.SaveBrowserGame(1818, null, null);
+
+        var result = await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818, sortByPing = true });
+        service.Query.Should().Be(new ServerBrowserQuery(MaxPages: 2, SortByPing: true, EnrichRegions: true));
+        result.GetProperty("servers")[0].GetProperty("countryCode").GetString().Should().Be("LI");
+        result.GetProperty("nextCursor").GetString().Should().Be("page2");
+        result.GetProperty("gameInfo").GetProperty("gameName").GetString().Should().Be("Test Game");
+        result.GetProperty("flagIcons").GetProperty("LI").GetString().Should().Be("data:image/png;base64," + png);
+        store.Prop.Companion.SavedBrowserGames.Should().ContainSingle().Which.Name.Should().Be("Test Game");
+
+        await InvokeAsync(bridge, "companion.servers.browse", new { placeId = 1818, cursor = "page2", append = true });
+        service.Query.Should().Be(new ServerBrowserQuery(MaxPages: 1, Cursor: "page2", EnrichRegions: true));
+        vm.Companion.PublicServers.Select(s => s.Id).Should().Equal("first", "second");
+    }
+
+    private sealed class BrowserServerService : IRoValraService
+    {
+        public ServerBrowserQuery? Query { get; private set; }
+
+        public Task<ServerLocationInfo?> ResolveServerLocationAsync(string ip, CancellationToken ct = default) =>
+            Task.FromResult<ServerLocationInfo?>(null);
+
+        public Task<ServerBrowserPage> BrowsePublicServersAsync(
+            long placeId, ServerBrowserQuery? query = null, CancellationToken ct = default)
+        {
+            Query = query;
+            var first = new PublicServerBrowserEntry("first", 1, 10, 20, 60, CountryCode: "LI");
+            return Task.FromResult(query?.Cursor == null
+                ? new ServerBrowserPage([first], "page2", 1)
+                : new ServerBrowserPage([first with { Id = "FIRST" }, first with { Id = "second" }], null, 1));
+        }
+    }
+
+    private sealed class BrowserAuthService : IRobloxAuthService
+    {
+        public const string Thumbnail = "https://example.com/game.png";
+        public int Calls { get; private set; }
+
+        public Task<RobloxGameInfo?> GetGameInfoByPlaceIdAsync(long placeId, CancellationToken ct = default)
+        {
+            Calls++;
+            return Task.FromResult<RobloxGameInfo?>(new RobloxGameInfo(placeId, 42, "Test Game", Thumbnail));
+        }
+
+        public Task<AuthenticatedUser> GetAuthenticatedUserAsync(string cookie, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<string> GenerateAuthTicketAsync(string cookie, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<ResolvedShareLink> ResolveShareLinkAsync(string cookie, string shareCode, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<string?> GetAvatarThumbnailUrlAsync(long userId, string size = "150x150", bool isCircular = true, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<long> ResolveUserIdByUsernameAsync(string username, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<RobloxUserPresence> GetUserPresenceAsync(string cookie, long userId, CancellationToken ct = default) => throw new NotSupportedException();
+        public void Dispose() { }
     }
 
     [Fact]

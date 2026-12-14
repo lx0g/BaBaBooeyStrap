@@ -1073,6 +1073,71 @@ public sealed class ServerHubAndR4CompanionTests : IDisposable
     // Test Doubles
     // =========================================================================
 
+    [Fact]
+    public async Task Browser_EnrichesFromClosestRegionAndPreservesPingOrder()
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("games.roblox.com/v1/games/1818/servers/0").RespondWithJson(new
+        {
+            data = new[]
+            {
+                new { id = "slow", maxPlayers = 10, ping = 80 },
+                new { id = "fast", maxPlayers = 10, ping = 20 }
+            }
+        });
+        handler.WhenGet("apis.rovalra.com/v1/datacenters/list").RespondWithJson(new[]
+        {
+            new { location = new { country = "JP", latLong = new[] { 35, 139 } } },
+            new { location = new { country = "US", latLong = new[] { 39, -77 } } }
+        });
+        handler.WhenGet("servers/region?place_id=1818&region=US")
+            .RespondWithJson(new { servers = new[] { new { server_id = "FAST" } } });
+        handler.WhenGet("servers/region?place_id=1818&region=JP")
+            .RespondWithJson(new { servers = new[] { new { server_id = "fast" }, new { server_id = "slow" } } });
+        using var service = new RoValraService(handler.ToHttpClient(), clientLatitude: 39, clientLongitude: -77);
+
+        var page = await service.BrowsePublicServersAsync(1818, new ServerBrowserQuery(SortByPing: true, EnrichRegions: true));
+
+        page.Servers.Select(s => s.Id).Should().Equal("fast", "slow");
+        page.Servers.Select(s => s.CountryCode).Should().Equal("US", "JP");
+        page.Servers[0].RegionCode.Should().Be("US-East");
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task Browser_StillReturnsServersWhenRegionQueryFails(HttpStatusCode status)
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("games.roblox.com/v1/games/1818/servers/0")
+            .RespondWithJson(new { data = new[] { new { id = "live", maxPlayers = 10 } } });
+        handler.WhenGet("apis.rovalra.com/v1/datacenters/list")
+            .RespondWithJson(new[] { new { location = new { country = "US" } } });
+        handler.WhenGet("servers/region?place_id=1818&region=US").RespondWithStatus(status);
+        using var service = new RoValraService(handler.ToHttpClient(), clientLatitude: 39, clientLongitude: -77);
+
+        var page = await service.BrowsePublicServersAsync(1818, new ServerBrowserQuery(EnrichRegions: true));
+
+        var server = page.Servers.Should().ContainSingle().Which;
+        server.Id.Should().Be("live");
+        server.CountryCode.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Browser_ForwardsEscapedCursorAndReturnsNextCursor()
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("limit=100&cursor=a%2Bb%3D")
+            .RespondWithJson(new { nextPageCursor = "next", data = new[] { new { id = "live", maxPlayers = 10 } } });
+        using var service = new RoValraService(handler.ToHttpClient());
+
+        var page = await service.BrowsePublicServersAsync(1818, new ServerBrowserQuery(MaxPages: 1, Cursor: "a+b="));
+
+        page.PagesFetched.Should().Be(1);
+        page.NextCursor.Should().Be("next");
+        page.Servers.Should().ContainSingle().Which.CountryCode.Should().BeNull();
+    }
+
     private sealed class TestHttpClientFactory(HttpClient client) : IAppHttpClientFactory
     {
         public HttpClient CreateClient(string name = AppHttpClientNames.Default) => client;

@@ -119,7 +119,7 @@ class UiBridgeClient {
     const isZh = navigator.language.toLowerCase().startsWith('zh');
     this.mockState = {
       needsOnboarding: false,
-      appVersion: '2.0.2',
+      appVersion: '2.1.0',
       runtimeInfo: '.NET 8.0 | win-x64 | WebView2 Showcase',
       paths: {
         base: 'C:\\Users\\Player\\AppData\\Local\\BaBaBooeyStrap',
@@ -178,7 +178,7 @@ class UiBridgeClient {
           cleanRobloxCrashDumps: false,
           cleanerStatusText: '142 MB ready to reclaim',
           isCleaning: false,
-          appUpdateStatusText: 'Up to date (2.0.2)',
+          appUpdateStatusText: 'Up to date (2.1.0)',
           isCheckingAppUpdate: false,
           liveLogs: [
             '[17:04:11] [INFO] Core.Bootstrapper: CDN mirror setup.rbxcdn.com selected (14ms)',
@@ -426,10 +426,11 @@ class UiBridgeClient {
             { sessionId: 's1', placeId: 4111023553, gameName: 'Deepwoken', jobId: 'f4a92c11', serverRegion: 'Tokyo · JP', estimatedPingMs: 28, accountUsername: 'MainBuilder', startedAtUtc: '2026/12/13 16:18', endedAtUtc: null, duration: '00:42:18' },
           ],
           publicServers: [
-            { jobId: 'jp-tyo-91a', playing: 18, maxPlayers: 24, pingMs: 24, fps: 59.8, region: 'Tokyo, JP' },
-            { jobId: 'sg-sin-42b', playing: 11, maxPlayers: 24, pingMs: 56, fps: 59.5, region: 'Singapore, SG' },
-            { jobId: 'us-lax-08c', playing: 22, maxPlayers: 24, pingMs: 138, fps: 58.2, region: 'Los Angeles, US' },
+            { jobId: 'jp-tyo-91a', playing: 18, maxPlayers: 24, pingMs: 24, fps: 59.8, region: 'Tokyo, JP', countryCode: 'JP' },
+            { jobId: 'sg-sin-42b', playing: 11, maxPlayers: 24, pingMs: 56, fps: 59.5, region: 'Singapore, SG', countryCode: 'SG' },
+            { jobId: 'us-lax-08c', playing: 22, maxPlayers: 24, pingMs: 138, fps: 58.2, region: 'Los Angeles, US', countryCode: 'US' },
           ],
+          savedBrowserGames: [],
           isLoadingServers: false,
           statusMessage: 'Companion live telemetry synced',
         },
@@ -539,8 +540,38 @@ class UiBridgeClient {
       } as unknown as T;
     }
 
-    if (method === 'companion.servers.browse') {
-      return { servers: s.companion.publicServers, state: structuredClone(s) } as unknown as T;
+    if (method === 'companion.games.resolve' || method === 'companion.servers.browse') {
+      const placeId = Number(params?.placeId);
+      const saved = s.companion.savedBrowserGames.find(game => game.placeId === placeId);
+      const target = s.accounts.savedTargets.find(item => item.placeId === placeId);
+      const gameName = saved?.name || target?.gameName || target?.name || `Place ${placeId}`;
+      const gameInfo = { placeId, universeId: placeId, gameName, thumbnailUrl: null };
+      if (method === 'companion.games.resolve') return { gameInfo } as unknown as T;
+      return {
+        servers: s.companion.publicServers, nextCursor: null, gameInfo, flagIcons: {}, state: structuredClone(s),
+      } as unknown as T;
+    }
+
+    if (method === 'companion.games.save') {
+      const placeId = Number(params?.placeId);
+      const game = {
+        placeId,
+        name: String(params?.name ?? `Place ${placeId}`),
+        thumbnailUrl: typeof params?.thumbnailUrl === 'string' ? params.thumbnailUrl : null,
+      };
+      const games = s.companion.savedBrowserGames;
+      const index = games.findIndex(item => item.placeId === placeId);
+      if (index < 0) games.push(game);
+      else games[index] = game;
+      return { saved: true, game, state: structuredClone(s) } as unknown as T;
+    }
+
+    if (method === 'companion.games.remove') {
+      const placeId = Number(params?.placeId);
+      const games = s.companion.savedBrowserGames;
+      s.companion.savedBrowserGames = games.filter(game => game.placeId !== placeId);
+      const removed = s.companion.savedBrowserGames.length !== games.length;
+      return { removed, state: structuredClone(s) } as unknown as T;
     }
 
     return structuredClone(s) as unknown as T;

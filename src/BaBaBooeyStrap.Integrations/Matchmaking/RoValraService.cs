@@ -17,6 +17,7 @@ public sealed class RoValraService : IRoValraService, IDisposable
     private const double EarthRadiusKm = 6371.0;
     private const int LockStripeCount = 64;
     private const int MaxBestRegionsToQuery = 6;
+    private const int MaxBrowserRegionsToQuery = 12;
     private const int MaxConcurrentRegionQueries = 3;
     private const int MaxJsonResponseBytes = 512 * 1024;
     private const int MaxServerLocationCacheEntries = 1024;
@@ -566,7 +567,7 @@ public sealed class RoValraService : IRoValraService, IDisposable
         return allocations;
     }
 
-    private async Task<List<string>> GetOrderedBestRegionsAsync(CancellationToken ct)
+    private async Task<List<string>> GetOrderedBestRegionsAsync(CancellationToken ct, int maxRegions = MaxBestRegionsToQuery)
     {
         double clientLat = _clientLatitude ?? 0;
         double clientLon = _clientLongitude ?? 0;
@@ -602,17 +603,18 @@ public sealed class RoValraService : IRoValraService, IDisposable
             .ThenBy(c => c.DistanceKm)
             .Select(c => c.Country)
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(MaxBestRegionsToQuery)
+            .Take(maxRegions)
             .ToList();
     }
 
     private async Task<IReadOnlyList<IReadOnlyList<string>>> QueryOrderedRegionsServerIdsAsync(
         long placeId,
         IReadOnlyList<string> orderedRegions,
-        CancellationToken ct)
+        CancellationToken ct,
+        int maxConcurrency = MaxConcurrentRegionQueries)
     {
         var results = new IReadOnlyList<string>[orderedRegions.Count];
-        using var concurrencyGate = new SemaphoreSlim(MaxConcurrentRegionQueries, MaxConcurrentRegionQueries);
+        using var concurrencyGate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
 
         var tasks = orderedRegions.Select(async (region, index) =>
         {
@@ -638,6 +640,34 @@ public sealed class RoValraService : IRoValraService, IDisposable
         return servers.Values.ToArray();
     }
 
+    private async Task<Dictionary<string, string>> GetBrowserCountriesAsync(long placeId, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(3500));
+        var serverIdToIso = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var regions = await GetOrderedBestRegionsAsync(timeout.Token, MaxBrowserRegionsToQuery).ConfigureAwait(false);
+            var lists = await QueryOrderedRegionsServerIdsAsync(placeId, regions, timeout.Token, maxConcurrency: 4)
+                .ConfigureAwait(false);
+            timeout.Token.ThrowIfCancellationRequested();
+            for (int i = 0; i < regions.Count; i++)
+            {
+                string iso = NormalizeCountryToIso(regions[i]);
+                if (iso.Length != 2 || !char.IsAsciiLetter(iso[0]) || !char.IsAsciiLetter(iso[1])) continue;
+
+                foreach (string id in lists[i])
+                    serverIdToIso.TryAdd(id, iso.ToUpperInvariant());
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.Debug("RoValraService", $"Browser country lookup failed for place {placeId}: {ex.Message}");
+            serverIdToIso.Clear();
+        }
+        return serverIdToIso;
+    }
+
     public async Task<ServerBrowserPage> BrowsePublicServersAsync(
         long placeId,
         ServerBrowserQuery? query = null,
@@ -654,6 +684,7 @@ public sealed class RoValraService : IRoValraService, IDisposable
         string excludeFull = effective.ExcludeFullGames ? "true" : "false";
 
         var seen = new Dictionary<string, PublicServerBrowserEntry>(StringComparer.OrdinalIgnoreCase);
+        var countriesTask = effective.EnrichRegions ? GetBrowserCountriesAsync(placeId, ct) : null;
         string? cursor = effective.Cursor;
         int pagesFetched = 0;
 
@@ -723,6 +754,17 @@ public sealed class RoValraService : IRoValraService, IDisposable
         catch (Exception ex)
         {
             _logger.Debug("RoValraService", $"BrowsePublicServersAsync failed for place {placeId}: {ex.Message}");
+        }
+
+        if (countriesTask != null)
+        {
+            var serverIdToIso = await countriesTask.ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            foreach (var entry in seen.Values)
+            {
+                if (serverIdToIso.TryGetValue(entry.Id, out string? iso))
+                    seen[entry.Id] = entry with { CountryCode = iso, RegionCode = ResolveRegionCode(iso, string.Empty) };
+            }
         }
 
         IEnumerable<PublicServerBrowserEntry> ordered = seen.Values;

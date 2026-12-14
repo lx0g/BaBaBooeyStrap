@@ -1,9 +1,12 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Windows;
 using BaBaBooeyStrap.Core.Companion;
 using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
+using BaBaBooeyStrap.Core.Networking;
+using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
 using BaBaBooeyStrap.Integrations.Companion;
 using BaBaBooeyStrap.Integrations.Matchmaking;
@@ -14,6 +17,8 @@ namespace BaBaBooeyStrap.App.ViewModels;
 public sealed class CompanionViewModel : ViewModelBase, IDisposable
 {
     private readonly Settings _settings;
+    private readonly IRobloxAuthService? _injectedAuthService;
+    private readonly ConcurrentDictionary<long, RobloxGameInfo> _gameInfoCache = new();
     private readonly ICompanionHudStateService? _hudStateService;
     private readonly ISessionTimerService _timerService;
     private readonly ISessionHistoryStore _historyStore;
@@ -40,8 +45,10 @@ public sealed class CompanionViewModel : ViewModelBase, IDisposable
         IProcessErgonomicsService processErgonomicsService,
         WindowManipulationService? windowManipulationService = null,
         WindowTilingService? windowTilingService = null,
-        Action<string, object?[]>? setLocalizedStatus = null)
+        Action<string, object?[]>? setLocalizedStatus = null,
+        IRobloxAuthService? authService = null)
     {
+        _injectedAuthService = authService;
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _hudStateService = hudStateService;
         _timerService = timerService ?? throw new ArgumentNullException(nameof(timerService));
@@ -276,19 +283,70 @@ public sealed class CompanionViewModel : ViewModelBase, IDisposable
         }
     }
 
+    public async Task<RobloxGameInfo?> ResolveGameInfoAsync(long placeId, CancellationToken ct = default)
+    {
+        if (placeId <= 0) return null;
+        ct.ThrowIfCancellationRequested();
+        if (_gameInfoCache.TryGetValue(placeId, out var cached)) return cached;
+
+        using var auth = _injectedAuthService == null ? new RobloxAuthService(AppHttpClientFactory.Shared) : null;
+        var info = await (_injectedAuthService ?? auth!).GetGameInfoByPlaceIdAsync(placeId, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (info != null) _gameInfoCache[placeId] = info;
+        return info;
+    }
+
+    public IReadOnlyList<SavedBrowserGame> SavedBrowserGames => GetSavedBrowserGames();
+
+    public IReadOnlyList<SavedBrowserGame> GetSavedBrowserGames() =>
+        (Companion.SavedBrowserGames ?? []).Select(g => g.Clone()).ToList();
+
+    public SavedBrowserGame SaveBrowserGame(long placeId, string? name, string? thumbnailUrl)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(placeId);
+        var games = Companion.SavedBrowserGames ??= [];
+        var game = games.FirstOrDefault(g => g.PlaceId == placeId);
+        if (game == null)
+        {
+            game = new SavedBrowserGame { PlaceId = placeId };
+            games.Add(game);
+        }
+
+        if (!string.IsNullOrWhiteSpace(name)) game.Name = name.Trim();
+        if (string.IsNullOrWhiteSpace(game.Name)) game.Name = $"Place {placeId}";
+        if (!string.IsNullOrWhiteSpace(thumbnailUrl)) game.ThumbnailUrl = thumbnailUrl.Trim();
+        game.SavedAtUtc = DateTimeOffset.UtcNow;
+        OnPropertyChanged(nameof(SavedBrowserGames));
+        return game.Clone();
+    }
+
+    public bool RemoveBrowserGame(long placeId)
+    {
+        if (!(Companion.SavedBrowserGames?.RemoveAll(g => g.PlaceId == placeId) > 0)) return false;
+        OnPropertyChanged(nameof(SavedBrowserGames));
+        return true;
+    }
+
+    public Task<ServerBrowserPage> BrowsePublicServersAsync(
+        long placeId, ServerBrowserQuery? query, CancellationToken cancellationToken) =>
+        BrowsePublicServersAsync(placeId, query, append: false, ct: cancellationToken);
+
     public async Task<ServerBrowserPage> BrowsePublicServersAsync(
         long placeId,
         ServerBrowserQuery? query = null,
+        bool append = false,
         CancellationToken ct = default)
     {
         IsLoadingServers = true;
         try
         {
             var page = await _roValraService.BrowsePublicServersAsync(placeId, query, ct).ConfigureAwait(true);
-            PublicServers.Clear();
+            ct.ThrowIfCancellationRequested();
+            var ids = append ? PublicServers.Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
+            if (!append) PublicServers.Clear();
             foreach (var server in page.Servers)
             {
-                PublicServers.Add(server);
+                if (ids == null || ids.Add(server.Id)) PublicServers.Add(server);
             }
             return page;
         }
