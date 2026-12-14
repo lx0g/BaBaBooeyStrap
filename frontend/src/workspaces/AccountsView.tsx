@@ -30,6 +30,7 @@ import type {
 import { SpotlightCard } from '../components/SpotlightCard';
 import { CollapsibleSection, SegmentedPills, SpringSwitch, TactileSlider } from '../components/Controls';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
+import { TargetThumbnail } from '../components/TargetThumbnail';
 
 interface AccountsViewProps {
   state: AppStateSnapshotDto;
@@ -350,9 +351,14 @@ export function AccountsView({
                   <button
                     type="button"
                     onClick={() => void onInvoke('targets.setActive', { targetId: tgt.id })}
-                    className="truncate cursor-pointer px-3 py-1 font-semibold text-[var(--ui-text)] hover:text-[var(--ui-accent)]"
+                    className="inline-flex min-w-0 items-center gap-1.5 cursor-pointer px-3 py-1 font-semibold text-[var(--ui-text)] hover:text-[var(--ui-accent)]"
                   >
-                    {tgt.name}
+                    <TargetThumbnail
+                      size="sm"
+                      thumbnailUrl={tgt.thumbnailUrl}
+                      isUserTarget={Boolean(tgt.userId && tgt.userId > 0)}
+                    />
+                    <span className="truncate">{tgt.name}</span>
                   </button>
                   {isManagingTargets && (confirmDeleteTargetId === tgt.id ? (
                     <div className="flex shrink-0 items-center gap-1.5 px-1">

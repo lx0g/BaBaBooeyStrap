@@ -27,6 +27,7 @@ import type { AppStateSnapshotDto, BrowserGameInfoDto, WorkspaceId } from '../br
 import { getSpringConfig } from '../skins/tokens';
 import { SpotlightCard } from '../components/SpotlightCard';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
+import { TargetThumbnail } from '../components/TargetThumbnail';
 
 interface CommandHubViewProps {
   state: AppStateSnapshotDto;
@@ -109,7 +110,8 @@ export function CommandHubView({
   const [targetJobId, setTargetJobId] = useState('');
   const [isManagingTargets, setIsManagingTargets] = useState(false);
   const [launchingTargetId, setLaunchingTargetId] = useState<string | null>(null);
-  const launchBusy = state.accounts.isLaunching || launchingTargetId !== null;
+  const [launchingAccountId, setLaunchingAccountId] = useState<string | null>(null);
+  const launchBusy = state.accounts.isLaunching || launchingTargetId !== null || launchingAccountId !== null;
   const [confirmDeleteTargetId, setConfirmDeleteTargetId] = useState<string | null>(null);
   // Unrelated bridge snapshots also recreate the targets array.
   const targetsKey = JSON.stringify(state.accounts.savedTargets);
@@ -518,10 +520,17 @@ export function CommandHubView({
                         onClick={() => void onInvoke('targets.setActive', { targetId: tgt.id })}
                       />
                     )}
-                    <div className="min-w-0">
-                      <div className="truncate text-[13.5px] font-bold text-[var(--ui-text)]">{tgt.name}</div>
-                      <div className="truncate font-mono-code text-[11px] text-[var(--ui-text-muted)]">
-                        {tgt.targetInput}
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <TargetThumbnail
+                        size="md"
+                        thumbnailUrl={tgt.thumbnailUrl}
+                        isUserTarget={Boolean(tgt.userId && tgt.userId > 0)}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13.5px] font-bold text-[var(--ui-text)]">{tgt.name}</div>
+                        <div className="truncate font-mono-code text-[11px] text-[var(--ui-text-muted)]">
+                          {tgt.targetInput}
+                        </div>
                       </div>
                     </div>
                     {isManagingTargets && (confirmDeleteTargetId === tgt.id ? (
@@ -644,13 +653,29 @@ export function CommandHubView({
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    onIgniteLaunch();
-                    void onInvoke('launch.account', { accountId: acc.id });
+                  disabled={launchBusy}
+                  onClick={async () => {
+                    if (launchBusy) return;
+                    if (hasTarget) {
+                      const targetLabel = accounts.resolvedGameName || accounts.targetName || accounts.launchTargetInput.trim();
+                      onNotify?.(
+                        isZh ? `正在以 ${acc.username} 加入「${targetLabel}」…` : `Joining ${targetLabel} as ${acc.username}…`,
+                        'success',
+                      );
+                    }
+                    try {
+                      setLaunchingAccountId(acc.id);
+                      onIgniteLaunch();
+                      await onInvoke('launch.account', { accountId: acc.id });
+                    } finally {
+                      setLaunchingAccountId(null);
+                    }
                   }}
                   className="ui-btn !px-2.5 !py-1.5 !text-xs"
                 >
-                  <Play className="h-3 w-3" />
+                  {launchingAccountId === acc.id
+                    ? <Loader2 className={`h-3 w-3 ${reduced ? '' : 'animate-spin'}`} />
+                    : <Play className="h-3 w-3" />}
                   {isZh ? '啟動' : 'Play'}
                 </button>
               </div>

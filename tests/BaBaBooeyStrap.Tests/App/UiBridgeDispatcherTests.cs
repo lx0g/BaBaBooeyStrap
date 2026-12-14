@@ -84,6 +84,36 @@ public sealed class UiBridgeDispatcherTests : IDisposable
     }
 
     [Fact]
+    public async Task SavedTargets_ReplacementSyncsFollowedUserAndThumbnail()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox);
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+        var targets = vm.AccountManagement.SavedTargets;
+        var target = new SavedJoinTarget { Name = "Friend", TargetInput = "12345" };
+        targets.Add(target);
+
+        var synced = new TaskCompletionSource<SavedTargetDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.EventRaised += (_, e) =>
+        {
+            if (e.Event == "state:sync" && e.Payload is AppStateSnapshotDto state &&
+                state.Accounts.SavedTargets.FirstOrDefault(t => t.Id == target.Id) is { } updated)
+            {
+                synced.TrySetResult(updated);
+            }
+        };
+
+        target.UserId = 12345;
+        target.ThumbnailUrl = "https://example.com/avatar.png";
+        targets[targets.IndexOf(target)] = target;
+
+        var snapshot = await synced.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        snapshot.UserId.Should().Be(12345);
+        snapshot.ThumbnailUrl.Should().Be(target.ThumbnailUrl);
+    }
+
+    [Fact]
     public async Task BrowserGames_SaveAndRemovePersistAndUpdateState()
     {
         using var sandbox = new TestSandboxPaths();

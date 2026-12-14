@@ -109,6 +109,7 @@ public sealed class UiBridgeDispatcher : IDisposable
         _vm.Companion.PropertyChanged += OnCompanionPropertyChanged;
         _vm.AccountManagement.PropertyChanged += OnAccountManagementPropertyChanged;
         _vm.AccountManagement.RunningInstances.CollectionChanged += OnRunningInstancesCollectionChanged;
+        _vm.AccountManagement.SavedTargets.CollectionChanged += OnSavedTargetsCollectionChanged;
         _liveTickTimer = new System.Threading.Timer(OnLiveTick, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
     }
 
@@ -171,6 +172,25 @@ public sealed class UiBridgeDispatcher : IDisposable
         if (_disposed) return;
         EmitEvent("instances:updated", new { count = _vm.AccountManagement.RunningInstances.Count });
         ScheduleDebouncedStateSync();
+    }
+
+    private void OnSavedTargetsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (!_disposed) ScheduleDebouncedStateSync();
+    }
+
+    private async Task BackfillSavedTargetsAsync()
+    {
+        if (_disposed) return;
+        try
+        {
+            await _vm.AccountManagement.BackfillMissingTargetThumbnailsAsync();
+        }
+        catch (ObjectDisposedException) when (_disposed) { }
+        catch (Exception ex)
+        {
+            Logger.DebugStatic("UiBridge.SavedTargets", $"Thumbnail backfill failed: {ex.Message}");
+        }
     }
 
     private void ScheduleDebouncedStateSync()
@@ -799,6 +819,7 @@ public sealed class UiBridgeDispatcher : IDisposable
                 _vm.AccountManagement.LaunchTargetInput = input;
                 _vm.AccountManagement.LaunchJobId = jobId;
                 bool saved = _vm.AccountManagement.SaveCurrentJoinTarget();
+                if (saved) _ = BackfillSavedTargetsAsync();
                 return new { saved, state = BuildStateSnapshot() };
             }
 
@@ -2856,6 +2877,7 @@ public sealed class UiBridgeDispatcher : IDisposable
         _vm.Companion.PropertyChanged -= OnCompanionPropertyChanged;
         _vm.AccountManagement.PropertyChanged -= OnAccountManagementPropertyChanged;
         _vm.AccountManagement.RunningInstances.CollectionChanged -= OnRunningInstancesCollectionChanged;
+        _vm.AccountManagement.SavedTargets.CollectionChanged -= OnSavedTargetsCollectionChanged;
         try { _liveTickTimer?.Dispose(); } catch { }
         lock (_syncDebounceLock)
         {
