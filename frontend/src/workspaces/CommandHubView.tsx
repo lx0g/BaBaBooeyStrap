@@ -6,8 +6,10 @@ import {
   Cpu,
   Crown,
   Focus,
+  Gamepad2,
   Layers,
   LayoutGrid,
+  Loader2,
   Maximize2,
   Play,
   Plus,
@@ -15,11 +17,13 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  User,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import type { AppStateSnapshotDto, WorkspaceId } from '../bridge/types';
+import { parsePlaceId } from '../bridge/parsePlaceId';
+import type { AppStateSnapshotDto, BrowserGameInfoDto, WorkspaceId } from '../bridge/types';
 import { getSpringConfig } from '../skins/tokens';
 import { SpotlightCard } from '../components/SpotlightCard';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
@@ -31,6 +35,59 @@ interface CommandHubViewProps {
   onInvoke: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
   onNotify?: (message: string, variant?: 'success' | 'error' | 'warning') => void;
   onIgniteLaunch: () => void;
+}
+
+const gameCache = new Map<number, BrowserGameInfoDto>();
+const pendingGames = new Map<number, Promise<BrowserGameInfoDto | undefined>>();
+
+function useGameInfo(placeId: number, onInvoke: CommandHubViewProps['onInvoke']) {
+  const [resolved, setResolved] = useState<BrowserGameInfoDto>();
+  useEffect(() => {
+    if (placeId <= 0 || gameCache.has(placeId)) return;
+    let cancelled = false;
+    let request = pendingGames.get(placeId);
+    if (!request) {
+      request = onInvoke<{ gameInfo?: BrowserGameInfoDto | null }>('companion.games.resolve', { placeId })
+        .then(({ gameInfo }) => {
+          if (gameInfo?.placeId !== placeId) return;
+          gameCache.set(placeId, gameInfo);
+          return gameInfo;
+        })
+        .finally(() => pendingGames.delete(placeId));
+      pendingGames.set(placeId, request);
+    }
+    request.then(info => {
+      if (!cancelled && info) setResolved(info);
+    }).catch(() => {
+      // App reports bridge errors. Keep showing local session details.
+    });
+    return () => { cancelled = true; };
+  }, [placeId, onInvoke]);
+  return resolved?.placeId === placeId ? resolved : gameCache.get(placeId);
+}
+
+function HeroImage({ url, children }: { url?: string | null; children: React.ReactNode }) {
+  const [failedImageUrl, setFailedImageUrl] = useState<string>();
+  if (!url || failedImageUrl === url) return children;
+  return <img key={url} src={url} alt="" className="h-full w-full object-cover" onError={() => setFailedImageUrl(url)} />;
+}
+
+function greetingBucket(): 'morning' | 'afternoon' | 'evening' {
+  const hour = new Date().getHours();
+  if (hour >= 5 && hour < 12) return 'morning';
+  if (hour >= 12 && hour < 18) return 'afternoon';
+  return 'evening';
+}
+
+function IdleTitle({ name, isZh }: { name?: string; isZh: boolean }) {
+  const [period, setPeriod] = useState(greetingBucket);
+  useEffect(() => {
+    const timer = window.setInterval(() => setPeriod(greetingBucket()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  if (!name) return isZh ? '準備好進入 Roblox 世界' : 'Ready to Launch Roblox';
+  const greeting = { morning: '早安', afternoon: '午安', evening: '晚安' };
+  return isZh ? `${greeting[period]}，${name}` : `Good ${period}, ${name}`;
 }
 
 export function CommandHubView({
@@ -51,6 +108,8 @@ export function CommandHubView({
   const [targetInput, setTargetInput] = useState('');
   const [targetJobId, setTargetJobId] = useState('');
   const [isManagingTargets, setIsManagingTargets] = useState(false);
+  const [launchingTargetId, setLaunchingTargetId] = useState<string | null>(null);
+  const launchBusy = state.accounts.isLaunching || launchingTargetId !== null;
   const [confirmDeleteTargetId, setConfirmDeleteTargetId] = useState<string | null>(null);
   // Unrelated bridge snapshots also recreate the targets array.
   const targetsKey = JSON.stringify(state.accounts.savedTargets);
@@ -66,11 +125,28 @@ export function CommandHubView({
     state.studio.experienceProfiles.find((p) => p.id === state.studio.activeDefaultProfileId) ??
     state.studio.experienceProfiles[0];
 
-  const handleLaunchResponse = (res: { launched?: boolean; error?: string; needsTarget?: boolean } | undefined) => {
-    if (res && res.launched === false && res.error) {
-      onNotify?.(res.error, res.needsTarget ? 'warning' : 'error');
-    }
-  };
+  const { accounts, companion } = state;
+  const { snapshot } = companion;
+  const activeSession = companion.recentSessions.find(
+    s => !s.endedAtUtc && (s.placeId > 0 || Boolean(s.gameName?.trim()))
+  );
+  const playingPlaceId = snapshot.placeId || activeSession?.placeId || 0;
+  const playingGameName = snapshot.gameName?.trim() || activeSession?.gameName?.trim() || '';
+  const isPlaying = running.length > 0 && (playingPlaceId > 0 || Boolean(playingGameName));
+  const focusedUsername = running.find(i => i.isFocused)?.accountUsername;
+  const activeAccount = accounts.items.find(a => a.username === focusedUsername)
+    ?? accounts.items.find(a => running.some(i => i.accountUsername === a.username))
+    ?? primaryAcc;
+  const matchesTarget = accounts.resolvedGamePlaceIdText.includes(String(playingPlaceId))
+    || parsePlaceId(accounts.launchTargetInput) === playingPlaceId;
+  const localCover = playingPlaceId > 0 ? (
+    companion.savedBrowserGames.find(g => g.placeId === playingPlaceId)?.thumbnailUrl
+    || accounts.savedTargets.find(t => t.placeId === playingPlaceId)?.thumbnailUrl
+    || (matchesTarget ? accounts.resolvedGameThumbnailUrl : null)
+  ) : null;
+  const resolvedInfo = useGameInfo(isPlaying && (!localCover || !playingGameName) ? playingPlaceId : 0, onInvoke);
+  const gameTitle = resolvedInfo?.gameName || playingGameName
+    || (playingPlaceId ? `Place ${playingPlaceId}` : isZh ? '正在遊玩 Roblox' : 'Playing Roblox');
 
   const handleSaveTarget = async () => {
     if (!targetInput.trim()) return;
@@ -136,19 +212,49 @@ export function CommandHubView({
               </span>
             </div>
 
-            <div>
-              <h2 className="font-display text-3xl font-black tracking-tight text-[var(--ui-text)] sm:text-4xl">
-                {state.accounts.resolvedGameName
-                  ? state.accounts.resolvedGameName
-                  : isZh
-                  ? '準備好進入 Roblox 世界'
-                  : 'Ready to Launch Roblox'}
-              </h2>
-              <p className="mt-1 max-w-xl text-[13px] text-[var(--ui-text-secondary)]">
-                {isZh
-                  ? `已就緒頻道 ${state.channel.channel} · ${state.studio.fastFlagCount} 項 FastFlags · ${state.studio.modPacks.filter((m) => m.enabled).length} 組啟用模組`
-                  : `Channel ${state.channel.channel} · ${state.studio.fastFlagCount} FastFlags · ${state.studio.modPacks.filter((m) => m.enabled).length} active ModPacks`}
-              </p>
+            <div className="flex items-center gap-4">
+              <div className="relative shrink-0">
+                <div className="grid h-20 w-20 place-items-center overflow-hidden rounded-[var(--ui-radius-control)] border border-[var(--ui-border-strong)] bg-[var(--ui-accent-soft)] text-3xl font-bold text-[var(--ui-accent)] sm:h-24 sm:w-24">
+                  {isPlaying ? (
+                    <HeroImage url={localCover || resolvedInfo?.thumbnailUrl}>
+                      <Gamepad2 className="h-10 w-10" />
+                    </HeroImage>
+                  ) : (
+                    <HeroImage url={primaryAcc?.avatarUrl}>
+                      {primaryAcc?.avatarInitial || <User className="h-10 w-10" />}
+                    </HeroImage>
+                  )}
+                </div>
+                {isPlaying && activeAccount && (
+                  <span
+                    title={activeAccount.username}
+                    className="absolute -right-1 -bottom-1 grid h-7 w-7 place-items-center overflow-hidden rounded-full border-2 border-[var(--ui-surface)] bg-[var(--ui-surface-elevated)] text-xs font-bold text-[var(--ui-accent)]"
+                  >
+                    <HeroImage url={activeAccount.avatarUrl}>{activeAccount.avatarInitial}</HeroImage>
+                  </span>
+                )}
+              </div>
+              <div className="min-w-0 space-y-1.5">
+                {isPlaying && (
+                  <span className="inline-flex items-center gap-1.5 rounded-[var(--ui-radius-pill)] border border-[var(--ui-border)] bg-[var(--ui-surface-elevated)] px-2 py-0.5 text-[11px] font-bold tracking-wider text-[var(--ui-success)]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                    {isZh ? '遊玩中' : 'PLAYING'}
+                  </span>
+                )}
+                <h2 className="font-display text-3xl font-black tracking-tight text-[var(--ui-text)] [overflow-wrap:anywhere] sm:text-4xl">
+                  {isPlaying ? gameTitle : <IdleTitle name={primaryAcc?.displayName || primaryAcc?.username} isZh={isZh} />}
+                </h2>
+                <p className="max-w-xl text-[13px] text-[var(--ui-text-secondary)]">
+                  {isZh
+                    ? `已就緒頻道 ${state.channel.channel} · ${state.studio.fastFlagCount} 項 FastFlags · ${state.studio.modPacks.filter((m) => m.enabled).length} 組啟用模組`
+                    : `Channel ${state.channel.channel} · ${state.studio.fastFlagCount} FastFlags · ${state.studio.modPacks.filter((m) => m.enabled).length} active ModPacks`}
+                </p>
+                {!isPlaying && hasTarget && (
+                  <div className="w-fit max-w-full truncate rounded-[var(--ui-radius-pill)] bg-[var(--ui-accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--ui-accent)]">
+                    {isZh ? '已選目標：' : 'Target: '}{accounts.resolvedGameName || accounts.launchTargetInput}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -157,11 +263,10 @@ export function CommandHubView({
                 whileHover={reduced ? undefined : { scale: 1.03 }}
                 whileTap={reduced ? undefined : { scale: 0.96 }}
                 transition={spring}
-                disabled={state.accounts.isLaunching}
+                disabled={launchBusy}
                 onClick={async () => {
                   onIgniteLaunch();
-                  const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.roblox');
-                  handleLaunchResponse(res);
+                  await onInvoke('launch.roblox');
                 }}
                 className="ui-btn ui-btn-primary !px-6 !py-3 !text-[14px]"
               >
@@ -178,13 +283,10 @@ export function CommandHubView({
               {hasTarget && (
                 <button
                   type="button"
-                  disabled={state.accounts.isLaunching}
+                  disabled={launchBusy}
                   onClick={async () => {
                     onIgniteLaunch();
-                    const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.roblox', {
-                      forceHome: true,
-                    });
-                    handleLaunchResponse(res);
+                    await onInvoke('launch.roblox', { forceHome: true });
                   }}
                   className="ui-btn !px-4 !py-3"
                 >
@@ -198,13 +300,12 @@ export function CommandHubView({
                   whileHover={reduced ? undefined : { scale: 1.02 }}
                   whileTap={reduced ? undefined : { scale: 0.97 }}
                   transition={spring}
-                  disabled={state.accounts.isLaunching}
+                  disabled={launchBusy}
                   onClick={async () => {
                     onIgniteLaunch();
                     const res = await onInvoke<{ launched?: boolean; error?: string; needsTarget?: boolean }>(
                       'launch.primary'
                     );
-                    handleLaunchResponse(res);
                     if (res?.needsTarget) onNavigate('Accounts');
                   }}
                   className="ui-btn !px-4 !py-3"
@@ -362,7 +463,9 @@ export function CommandHubView({
                 {isZh ? '常用啟動目標' : 'Saved Launch Targets'}
               </h3>
               <p className="text-xs text-[var(--ui-text-muted)]">
-                {isManagingTargets ? (isZh ? '選擇要刪除的目標' : 'Choose a target to remove') : isZh ? '點擊目標直接以當前主帳號或選定帳號進場' : 'One-click join with your active account'}
+                {isManagingTargets
+                  ? (isZh ? '選擇要刪除的目標' : 'Choose a target to remove')
+                  : (isZh ? '點擊卡片設為目標，點擊播放按鈕直接進場' : 'Click a card to select target, or click Play to join')}
               </p>
             </div>
             {state.accounts.savedTargets.length > 0 && (
@@ -392,70 +495,97 @@ export function CommandHubView({
             </div>
           ) : (
             <div className="grid gap-2.5 sm:grid-cols-2">
-              {state.accounts.savedTargets.map((tgt) => (
-                <div
-                  key={tgt.id}
-                  onClick={isManagingTargets ? undefined : async () => {
-                    onIgniteLaunch();
-                    const res = await onInvoke<{ launched?: boolean; error?: string }>('launch.target', {
-                      targetInput: tgt.targetInput,
-                      jobId: tgt.jobId ?? '',
-                    });
-                    handleLaunchResponse(res);
-                  }}
-                  className={`group flex items-center justify-between gap-2 border p-3.5 transition-all ${isManagingTargets ? 'flex-wrap' : 'cursor-pointer hover:border-[var(--ui-accent)]'}`}
-                  style={{
-                    borderRadius: 'var(--ui-radius-control)',
-                    background: 'var(--ui-surface-elevated)',
-                    borderColor: 'var(--ui-border)',
-                  }}
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-[13.5px] font-bold text-[var(--ui-text)]">{tgt.name}</div>
-                    <div className="truncate font-mono-code text-[11px] text-[var(--ui-text-muted)]">
-                      {tgt.targetInput}
-                    </div>
-                  </div>
-                  {isManagingTargets && (confirmDeleteTargetId === tgt.id ? (
-                    <div className="flex shrink-0 items-center gap-1.5 px-1">
+              {state.accounts.savedTargets.map((tgt) => {
+                const isActiveTarget = accounts.launchTargetInput === tgt.targetInput
+                  && (accounts.launchJobId || '') === (tgt.jobId || '');
+                const joinLabel = isZh ? `加入 ${tgt.name}` : `Join ${tgt.name}`;
+                return (
+                  <div
+                    key={tgt.id}
+                    className={`relative flex min-w-0 items-center justify-between gap-2 border p-3.5 transition-colors ${isManagingTargets ? 'flex-wrap' : ''}`}
+                    style={{
+                      borderRadius: 'var(--ui-radius-control)',
+                      background: isActiveTarget ? 'var(--ui-accent-soft)' : 'var(--ui-surface-elevated)',
+                      borderColor: isActiveTarget ? 'var(--ui-accent)' : 'var(--ui-border)',
+                    }}
+                  >
+                    {!isManagingTargets && (
                       <button
                         type="button"
-                        className="ui-btn !border-rose-500/70 !bg-rose-500/20 !px-2.5 !py-1 !text-xs !text-rose-300"
-                        onClick={() => {
-                          setConfirmDeleteTargetId(null);
-                          void onInvoke('targets.remove', { targetId: tgt.id });
+                        aria-label={isZh ? `選擇 ${tgt.name}` : `Select ${tgt.name}`}
+                        aria-pressed={isActiveTarget}
+                        className="absolute inset-0 cursor-pointer rounded-[inherit] hover:ring-1 hover:ring-[var(--ui-accent)]"
+                        onClick={() => void onInvoke('targets.setActive', { targetId: tgt.id })}
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <div className="truncate text-[13.5px] font-bold text-[var(--ui-text)]">{tgt.name}</div>
+                      <div className="truncate font-mono-code text-[11px] text-[var(--ui-text-muted)]">
+                        {tgt.targetInput}
+                      </div>
+                    </div>
+                    {isManagingTargets && (confirmDeleteTargetId === tgt.id ? (
+                      <div className="flex shrink-0 items-center gap-1.5 px-1">
+                        <button
+                          type="button"
+                          className="ui-btn !border-rose-500/70 !bg-rose-500/20 !px-2.5 !py-1 !text-xs !text-rose-300"
+                          onClick={() => {
+                            setConfirmDeleteTargetId(null);
+                            void onInvoke('targets.remove', { targetId: tgt.id });
+                          }}
+                        >
+                          {isZh ? '確認刪除' : 'Confirm'}
+                        </button>
+                        <button type="button" className="ui-btn !px-2 !py-1 !text-xs" onClick={() => setConfirmDeleteTargetId(null)}>
+                          {isZh ? '取消' : 'Cancel'}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        title={isZh ? '刪除目標' : 'Remove target'}
+                        className="ml-1 shrink-0 cursor-pointer border-l border-[var(--ui-border)] py-1 pl-1.5 pr-2 text-[var(--ui-text-muted)] hover:text-[var(--ui-danger)]"
+                        onClick={() => setConfirmDeleteTargetId(tgt.id)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    ))}
+                    {!isManagingTargets && (
+                      <button
+                        type="button"
+                        aria-label={joinLabel}
+                        title={joinLabel}
+                        disabled={launchBusy}
+                        onClick={async e => {
+                          e.stopPropagation();
+                          if (launchBusy) return;
+                          setLaunchingTargetId(tgt.id);
+                          try {
+                            onIgniteLaunch();
+                            onNotify?.(isZh ? `正在加入「${tgt.name}」…` : `Joining ${tgt.name}…`, 'success');
+                            await onInvoke<{ launched?: boolean; error?: string }>('launch.target', {
+                              targetInput: tgt.targetInput,
+                              jobId: tgt.jobId ?? '',
+                            });
+                          } finally {
+                            setLaunchingTargetId(null);
+                          }
+                        }}
+                        className="relative flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center transition-transform enabled:hover:scale-110 disabled:cursor-wait disabled:opacity-60"
+                        style={{
+                          borderRadius: 'var(--ui-radius-pill)',
+                          background: 'var(--ui-accent-soft)',
+                          color: 'var(--ui-accent)',
                         }}
                       >
-                        {isZh ? '確認刪除' : 'Confirm'}
+                        {launchingTargetId === tgt.id
+                          ? <Loader2 className={`h-4 w-4 ${reduced ? '' : 'animate-spin'}`} />
+                          : <Play className="h-3.5 w-3.5 fill-current" />}
                       </button>
-                      <button type="button" className="ui-btn !px-2 !py-1 !text-xs" onClick={() => setConfirmDeleteTargetId(null)}>
-                        {isZh ? '取消' : 'Cancel'}
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      title={isZh ? '刪除目標' : 'Remove target'}
-                      className="ml-1 shrink-0 cursor-pointer border-l border-[var(--ui-border)] py-1 pl-1.5 pr-2 text-[var(--ui-text-muted)] hover:text-[var(--ui-danger)]"
-                      onClick={() => setConfirmDeleteTargetId(tgt.id)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  ))}
-                  {!isManagingTargets && (
-                    <span
-                      className="flex h-8 w-8 shrink-0 items-center justify-center transition-transform group-hover:scale-110"
-                      style={{
-                        borderRadius: 'var(--ui-radius-pill)',
-                        background: 'var(--ui-accent-soft)',
-                        color: 'var(--ui-accent)',
-                      }}
-                    >
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                    </span>
-                  )}
-                </div>
-              ))}
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </SpotlightCard>

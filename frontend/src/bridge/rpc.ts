@@ -119,7 +119,7 @@ class UiBridgeClient {
     const isZh = navigator.language.toLowerCase().startsWith('zh');
     this.mockState = {
       needsOnboarding: false,
-      appVersion: '2.1.2',
+      appVersion: '2.1.3',
       runtimeInfo: '.NET 8.0 | win-x64 | WebView2 Showcase',
       paths: {
         base: 'C:\\Users\\Player\\AppData\\Local\\BaBaBooeyStrap',
@@ -178,7 +178,7 @@ class UiBridgeClient {
           cleanRobloxCrashDumps: false,
           cleanerStatusText: '142 MB ready to reclaim',
           isCleaning: false,
-          appUpdateStatusText: 'Up to date (2.1.2)',
+          appUpdateStatusText: 'Up to date (2.1.3)',
           isCheckingAppUpdate: false,
           liveLogs: [
             '[17:04:11] [INFO] Core.Bootstrapper: CDN mirror setup.rbxcdn.com selected (14ms)',
@@ -538,6 +538,19 @@ class UiBridgeClient {
         payload: await this.handleMock<FastFlagWorkspacePayload>('studio.fastflags.getAll'),
         state: structuredClone(s),
       } as unknown as T;
+    }
+
+    if (method === 'targets.setActive') {
+      const target = s.accounts.savedTargets.find(item => item.id === params?.targetId);
+      if (target) {
+        s.accounts.launchTargetInput = target.targetInput;
+        s.accounts.launchJobId = target.jobId ?? '';
+        s.accounts.targetName = target.name;
+        s.accounts.resolvedGameName = target.gameName || target.name;
+        s.accounts.resolvedGamePlaceIdText = target.placeId?.toString() ?? '';
+        s.accounts.resolvedGameThumbnailUrl = target.thumbnailUrl;
+      }
+      return structuredClone(s) as unknown as T;
     }
 
     if (method === 'companion.games.resolve' || method === 'companion.servers.browse') {
