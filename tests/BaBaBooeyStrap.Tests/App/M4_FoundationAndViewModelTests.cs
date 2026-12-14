@@ -454,7 +454,7 @@ public sealed class M4_FoundationAndViewModelTests : IDisposable
             settings, paths, globalSettingsMgr, stateMgr, robloxStateMgr, installer, (_, _) => { },
             mirrorSelector: mirrorSelector, logger: logger);
 
-        launchVm.AppVersion.Should().StartWith("2.0.");
+        launchVm.AppVersion.Should().StartWith("2.1.");
 
         launchVm.ShowLauncherTrayIcon = false;
         settings.ShowLauncherTrayIcon.Should().BeFalse();
