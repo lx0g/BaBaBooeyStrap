@@ -305,7 +305,7 @@ public sealed class ProcessSupervisorTests
     [Fact]
     public async Task WaitForNewClientMainWindowAsync_DeltaProbe_Cancellation_ThrowsOperationCanceledException()
     {
-        var supervisor = new ProcessSupervisor();
+        var supervisor = new ProcessSupervisor(() => Array.Empty<ClientWindowInfo>());
         using var cts = new CancellationTokenSource(30);
 
         Func<Task> act = async () => await supervisor.WaitForNewClientMainWindowAsync(

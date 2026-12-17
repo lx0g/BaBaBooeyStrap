@@ -9,6 +9,7 @@ using BaBaBooeyStrap.Core.Models;
 using BaBaBooeyStrap.Core.Models.Enums;
 using BaBaBooeyStrap.Core.Roblox;
 using BaBaBooeyStrap.Core.Storage;
+using BaBaBooeyStrap.MultiInstance;
 using BaBaBooeyStrap.MultiInstance.Abstractions;
 using BaBaBooeyStrap.Tests.Mocks;
 using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
@@ -119,6 +120,7 @@ public sealed class Scenario7_ExperienceProfilePreLaunchAndRestoreTests
             stateMgr,
             robloxStateMgr,
             multiInstanceController: new StubMultiInstanceController(),
+            processSupervisor: new ProcessSupervisor(processName: "Scenario7SandboxPlayer"),
             authService: authService,
             httpClient: httpClient,
             logger: Logger.Current);
@@ -128,7 +130,7 @@ public sealed class Scenario7_ExperienceProfilePreLaunchAndRestoreTests
 
         var result = await orchestrator.LaunchWithProgressAsync(launchSettings, null, null, skipDeploymentCheck: true);
 
-        result.Success.Should().BeTrue();
+        result.Success.Should().BeTrue("launch should succeed, but returned {0}", result.ErrorMessage);
         result.ProcessId.Should().BeNull("because -nolaunch must not spawn RobloxPlayerBeta.exe");
         handler.RecordedRequests.Should().Contain(r => r.RequestUri!.AbsoluteUri.Contains("places/2002/universe"));
 
@@ -225,6 +227,7 @@ public sealed class Scenario7_ExperienceProfilePreLaunchAndRestoreTests
             stateMgr,
             robloxStateMgr,
             multiInstanceController: new StubMultiInstanceController(),
+            processSupervisor: new ProcessSupervisor(processName: "Scenario7SandboxPlayer"),
             authService: new RobloxAuthService(httpClient),
             httpClient: httpClient,
             logger: Logger.Current);
@@ -232,7 +235,7 @@ public sealed class Scenario7_ExperienceProfilePreLaunchAndRestoreTests
         const string launchUri = "roblox-player:1+launchmode:play+gameinfo:ticket_full+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3Frequest%3DRequestGame%26placeId%3D445566";
         var result = await orchestrator.LaunchWithProgressAsync(new LaunchSettings([launchUri, "-nolaunch"]), null, null, skipDeploymentCheck: false);
 
-        result.Success.Should().BeTrue();
+        result.Success.Should().BeTrue("launch should succeed, but returned {0}", result.ErrorMessage);
         result.ProcessId.Should().BeNull();
 
         string versionDir = sandbox.GetVersionDirectory(versionGuid);

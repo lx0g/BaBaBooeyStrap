@@ -147,7 +147,8 @@ public sealed partial class LocalizationAndThemeTests : IDisposable
         {
             LocalizationService.Instance.ApplyLanguage(AppLanguage.English);
             var settings = new Settings();
-            var vm = new MainWindowViewModel(settings);
+            using var paths = new TestSandboxPaths();
+            var vm = new MainWindowViewModel(settings, paths: paths);
 
             vm.NavigationTabs.Should().Equal(
                 "Home", "Accounts", "Studio", "Companion", "Settings");

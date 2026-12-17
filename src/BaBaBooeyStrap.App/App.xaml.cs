@@ -687,7 +687,8 @@ public partial class App : Application
         string rawTarget,
         string? jobId,
         bool quietMode,
-        bool forceDisableMultiInstance)
+        bool forceDisableMultiInstance,
+        LaunchTarget? target = null)
     {
         if (_services?.Orchestrator == null) return;
 
@@ -713,8 +714,8 @@ public partial class App : Application
 
         try
         {
-            string effectiveTarget = RobloxLauncher.BuildEffectiveTargetInput(rawTarget, jobId);
-            var parsedTarget = RobloxLauncher.ParseTargetInput(effectiveTarget);
+            var parsedTarget = target ?? RobloxLauncher.ParseTargetInput(
+                RobloxLauncher.BuildEffectiveTargetInput(rawTarget, jobId));
 
             var progress = dialog?.ViewModel;
             void UpdateStatus(string msg)
@@ -1195,13 +1196,29 @@ public partial class App : Application
         }
     }
 
+    internal static RobloxAccount? SelectPrimaryLaunchAccount(IReadOnlyList<RobloxAccount> accounts) =>
+        accounts.FirstOrDefault(a => a.IsPrimary && !string.IsNullOrWhiteSpace(a.Cookie)) ??
+        accounts.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a.Cookie));
+
+    internal static LaunchTarget? ResolveExternalLinkLaunchTarget(string uri)
+    {
+        if (!uri.StartsWith("roblox://", StringComparison.OrdinalIgnoreCase) &&
+            !uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+            !uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var target = RobloxLauncher.ParseTargetFromUri(uri);
+        return target.PlaceId is > 0 || target.UserId is > 0 ||
+               !string.IsNullOrWhiteSpace(target.ShareCode) || !string.IsNullOrWhiteSpace(target.JobId)
+            ? target : null;
+    }
+
     internal async Task LaunchPlayerFromTrayOrSettingsAsync(LaunchSettings launchSettings)
     {
         if (_services?.Orchestrator == null) return;
 
         var orchestrator = _services.Orchestrator;
         var settingsManager = _services.SettingsManager;
-        var trayWrapper = _services.TrayWrapper;
 
         if (!launchSettings.QuietFlag.Active && settingsManager.Prop.ConfirmLaunches)
         {
@@ -1215,6 +1232,40 @@ public partial class App : Application
             }
         }
 
+        if (!launchSettings.NoLaunchFlag.Active &&
+            launchSettings.RobloxLaunchMode == LaunchMode.Player &&
+            ResolveExternalLinkLaunchTarget(launchSettings.RobloxLaunchArgs) is { } target &&
+            SelectPrimaryLaunchAccount(_services.AccountStore.LoadAll()) is { } account)
+        {
+            await ExecuteAccountLaunchAsync(account, launchSettings.RobloxLaunchArgs, target.JobId,
+                launchSettings.QuietFlag.Active, launchSettings.NoHoldFlag.Active, target);
+        }
+        else
+        {
+            await LaunchDirectWithDialogAsync(launchSettings);
+        }
+
+        try
+        {
+            _services.InstallerService.EnsureProtocolsPreserved();
+            _mainWindow?.ViewModel.AccountManagement.RefreshProtocolStatus();
+        }
+        catch { }
+
+        if (!settingsManager.Prop.MultiInstanceEnabled &&
+            !settingsManager.Prop.MinimizeToTray &&
+            (_mainWindow == null || !_mainWindow.IsVisible) &&
+            orchestrator.ProcessSupervisor.GetRunningRobloxPids().Count == 0)
+        {
+            ShutdownApp(0);
+        }
+    }
+
+    private async Task LaunchDirectWithDialogAsync(LaunchSettings launchSettings)
+    {
+        if (_services?.Orchestrator == null) return;
+        var orchestrator = _services.Orchestrator;
+        var settingsManager = _services.SettingsManager;
         using var cts = new CancellationTokenSource();
         IBootstrapperDialog? dialog = null;
 
@@ -1277,13 +1328,6 @@ public partial class App : Application
             }
             dialog?.CloseBootstrapper();
 
-            try
-            {
-                _services.InstallerService.EnsureProtocolsPreserved();
-                _mainWindow?.ViewModel.AccountManagement.RefreshProtocolStatus();
-            }
-            catch { }
-
             if (!result.Success && !launchSettings.QuietFlag.Active)
             {
                 FluentDialogService.ShowWarning(
@@ -1306,14 +1350,6 @@ public partial class App : Application
                     LocalizationService.Instance.GetString("Str_Dialog_ErrorTitle"),
                     ex.Message);
             }
-        }
-
-        if (!settingsManager.Prop.MultiInstanceEnabled &&
-            !settingsManager.Prop.MinimizeToTray &&
-            (_mainWindow == null || !_mainWindow.IsVisible) &&
-            orchestrator.ProcessSupervisor.GetRunningRobloxPids().Count == 0)
-        {
-            ShutdownApp(0);
         }
     }
 

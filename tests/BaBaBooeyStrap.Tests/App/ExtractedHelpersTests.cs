@@ -64,7 +64,7 @@ public sealed class ExtractedHelpersTests
     public void RobloxLauncher_WithLaunchTargetParser_NormalizesDeepLinkAndParsesAllVariants()
     {
         string normalized = RobloxLauncher.NormalizeLaunchArgs("roblox://experiences/start?placeId=1818&gameInstanceId=job-99&launchData=hello");
-        normalized.Should().StartWith("roblox-player:1+launchmode:play");
+        normalized.Should().Be("roblox://experiences/start?placeId=1818&gameInstanceId=job-99&launchData=hello");
 
         var fromUri = RobloxLauncher.ParseTargetFromUri(normalized);
         fromUri.Kind.Should().Be(LaunchTargetKind.Standard);

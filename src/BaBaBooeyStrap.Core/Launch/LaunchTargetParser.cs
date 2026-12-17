@@ -18,41 +18,64 @@ internal static partial class LaunchTargetParser
     [GeneratedRegex(@"^[A-Za-z0-9_]{3,20}$", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 100)]
     private static partial Regex UsernameRegex();
 
+    internal static bool IsSafeProtocolUri(string value) =>
+        value.Length <= PlaceLauncherUriBuilder.MaxLaunchUriLength &&
+        !value.Any(ch => char.IsWhiteSpace(ch) || char.IsControl(ch) || ch == '"');
+
+    internal static bool IsTrustedWebLink(string value) =>
+        IsSafeProtocolUri(value) && Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        IsTrustedRobloxWebUri(uri);
+
     public static string NormalizeLaunchArgs(string? rawArgs)
     {
         if (string.IsNullOrWhiteSpace(rawArgs)) return string.Empty;
-        string trimmed = rawArgs.Trim();
-
-        if (trimmed.StartsWith("roblox://", StringComparison.OrdinalIgnoreCase))
+        if (!rawArgs.StartsWith("roblox://", StringComparison.OrdinalIgnoreCase) &&
+            !IsTrustedWebLink(rawArgs))
         {
-            try
-            {
-                var uri = new Uri(trimmed);
-                var query = ParseSimpleQuery(uri.Query);
-                if (query.TryGetValue("placeId", out var pidStr) && long.TryParse(pidStr, out long placeId) && placeId > 0)
-                {
-                    var builder = new PlaceLauncherUriBuilder { PlaceId = placeId };
-                    if (query.TryGetValue("gameInstanceId", out var jobId)) builder.JobId = jobId;
-                    if (query.TryGetValue("linkCode", out var linkCode)) builder.LinkCode = linkCode;
-                    if (query.TryGetValue("accessCode", out var accessCode)) builder.AccessCode = accessCode;
-                    if (query.TryGetValue("launchData", out var launchData)) builder.LaunchData = launchData;
-                    return builder.BuildProtocolUri();
-                }
-            }
-            catch
-            {
-                return string.Empty;
-            }
-
-            return string.Empty;
+            return rawArgs;
         }
 
-        return trimmed;
+        var target = ParseTargetFromUri(rawArgs);
+        if (target.ShareCode is { } code)
+            return $"roblox://navigation/share_links?code={Uri.EscapeDataString(code)}&type=Server";
+
+        var fields = new List<string>();
+        if (target.PlaceId is > 0) fields.Add($"placeId={target.PlaceId}");
+        if (target.UserId is > 0) fields.Add($"userId={target.UserId}");
+        if (target.JobId is { } job) fields.Add($"gameInstanceId={Uri.EscapeDataString(job)}");
+        if (target.LinkCode is { } link) fields.Add($"linkCode={Uri.EscapeDataString(link)}");
+        if (target.AccessCode is { } access) fields.Add($"accessCode={Uri.EscapeDataString(access)}");
+        if (target.LaunchData is { } data) fields.Add($"launchData={Uri.EscapeDataString(data)}");
+
+        // Preserve other native navigation links for the client.
+        return fields.Count == 0 ? rawArgs : "roblox://experiences/start?" + string.Join('&', fields);
     }
 
     public static LaunchTarget ParseTargetFromUri(string launchUri)
     {
-        if (string.IsNullOrWhiteSpace(launchUri))
+        if (string.IsNullOrWhiteSpace(launchUri) || !IsSafeProtocolUri(launchUri))
+        {
+            return new LaunchTarget(LaunchTargetKind.Standard, null);
+        }
+
+        try
+        {
+            if (IsTrustedWebLink(launchUri))
+                return ParseTargetInput(launchUri, followUserMode: false);
+
+            if (launchUri.StartsWith("roblox://", StringComparison.OrdinalIgnoreCase))
+            {
+                // Legacy roblox://placeId=... has no authority or question mark.
+                string body = launchUri["roblox://".Length..].Split('#', 2)[0];
+                int separator = body.IndexOf('?');
+                string path = separator < 0 ? string.Empty : body[..separator];
+                var query = HttpUtility.ParseQueryString(body[(separator + 1)..]);
+                long.TryParse(query["placeId"], out long placeId);
+                return ParseQueryTarget(query, placeId,
+                    path.Equals("navigation/share_links", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        catch (ArgumentException)
         {
             return new LaunchTarget(LaunchTargetKind.Standard, null);
         }
@@ -70,7 +93,7 @@ internal static partial class LaunchTargetParser
                         parsed.JobId,
                         parsed.LinkCode,
                         UserId: parsed.UserId,
-                        AccessCode: parsed.AccessCode);
+                        AccessCode: parsed.AccessCode, LaunchData: parsed.LaunchData);
                 }
 
                 var kind = !string.IsNullOrWhiteSpace(parsed.LinkCode) || !string.IsNullOrWhiteSpace(parsed.AccessCode)
@@ -81,7 +104,7 @@ internal static partial class LaunchTargetParser
                     parsed.PlaceId > 0 ? parsed.PlaceId : null,
                     parsed.JobId,
                     parsed.LinkCode,
-                    AccessCode: parsed.AccessCode);
+                    AccessCode: parsed.AccessCode, LaunchData: parsed.LaunchData);
             }
             catch
             {
@@ -165,41 +188,44 @@ internal static partial class LaunchTargetParser
 
         var query = HttpUtility.ParseQueryString(uri.Query);
 
-        if (uri.AbsolutePath.Contains("/share", StringComparison.OrdinalIgnoreCase))
+        return ParseQueryTarget(query, ExtractPlaceId(uri, query),
+            uri.AbsolutePath.Contains("/share", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static LaunchTarget ParseQueryTarget(NameValueCollection query, long? placeId, bool isShare)
+    {
+        if (isShare)
         {
             var shareCode = query["code"];
             if (string.IsNullOrWhiteSpace(shareCode))
             {
-                throw new ArgumentException("Share link URL is missing the 'code' query parameter.", nameof(input));
+                throw new ArgumentException("Share link URL is missing the 'code' query parameter.", nameof(query));
             }
 
             var shareType = query["type"];
             if (!string.IsNullOrWhiteSpace(shareType) &&
                 !string.Equals(shareType, "Server", StringComparison.OrdinalIgnoreCase))
             {
-                throw new ArgumentException($"Unsupported share link type '{shareType}'. Expected 'Server'.", nameof(input));
+                throw new ArgumentException($"Unsupported share link type '{shareType}'. Expected 'Server'.", nameof(query));
             }
 
             return new LaunchTarget(LaunchTargetKind.ShareLink, PlaceId: null, ShareCode: shareCode.Trim());
         }
 
-        var placeId = ExtractPlaceId(uri, query);
-        if (placeId is null or <= 0)
-        {
-            throw new ArgumentException($"Could not extract a valid PlaceId from '{input}'.", nameof(input));
-        }
+        static string? Value(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
 
-        var linkCode = query["privateServerLinkCode"];
-        if (!string.IsNullOrWhiteSpace(linkCode))
-        {
-            return new LaunchTarget(LaunchTargetKind.PrivateServer, placeId.Value, LinkCode: linkCode.Trim());
-        }
+        var linkCode = Value(query["privateServerLinkCode"]) ?? Value(query["linkCode"]);
+        var accessCode = Value(query["accessCode"]);
+        var jobId = Value(query["gameInstanceId"] ?? query["jobId"] ?? query["gameId"]);
+        long.TryParse(query["userId"], out long userId);
+        if (placeId is not > 0 && userId <= 0 && jobId == null)
+            throw new ArgumentException("Missing Roblox launch target.", nameof(query));
 
-        var jobId = query["gameInstanceId"] ?? query["jobId"] ?? query["gameId"];
-        return new LaunchTarget(
-            LaunchTargetKind.Standard,
-            placeId.Value,
-            JobId: string.IsNullOrWhiteSpace(jobId) ? null : jobId.Trim());
+        var kind = userId > 0 ? LaunchTargetKind.FollowUser
+            : linkCode != null || accessCode != null ? LaunchTargetKind.PrivateServer
+            : LaunchTargetKind.Standard;
+        return new LaunchTarget(kind, placeId > 0 ? placeId : null, jobId, linkCode,
+            UserId: userId > 0 ? userId : null, AccessCode: accessCode, LaunchData: Value(query["launchData"]));
     }
 
     public static string BuildEffectiveTargetInput(string rawTarget, string? optionalJobId, bool followUserMode)
@@ -252,6 +278,7 @@ internal static partial class LaunchTargetParser
             return false;
         }
 
+        if (uri.UserInfo.Length != 0 || uri.OriginalString.Contains('\\')) return false;
         string host = uri.Host;
         return host.Equals("roblox.com", StringComparison.OrdinalIgnoreCase) ||
                host.EndsWith(".roblox.com", StringComparison.OrdinalIgnoreCase) ||
@@ -273,23 +300,5 @@ internal static partial class LaunchTargetParser
         }
 
         return null;
-    }
-
-    private static Dictionary<string, string> ParseSimpleQuery(string query)
-    {
-        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(query)) return dict;
-        string trimmed = query.TrimStart('?');
-        foreach (var pair in trimmed.Split('&', StringSplitOptions.RemoveEmptyEntries))
-        {
-            int idx = pair.IndexOf('=');
-            if (idx > 0)
-            {
-                string key = Uri.UnescapeDataString(pair[..idx]);
-                string val = Uri.UnescapeDataString(pair[(idx + 1)..]);
-                dict[key] = val;
-            }
-        }
-        return dict;
     }
 }

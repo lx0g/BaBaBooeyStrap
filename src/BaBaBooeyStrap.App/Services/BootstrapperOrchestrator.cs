@@ -756,6 +756,7 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                     resolution.PlaceId > 0 &&
                     string.IsNullOrWhiteSpace(jobId) &&
                     string.IsNullOrWhiteSpace(resolution.LinkCode) &&
+                    string.IsNullOrWhiteSpace(resolution.Target.AccessCode) &&
                     !resolution.FollowUserId.HasValue)
                 {
                     try
@@ -809,6 +810,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                     PlaceId = resolution.PlaceId,
                     JobId = jobId,
                     LinkCode = resolution.LinkCode,
+                    AccessCode = resolution.Target.AccessCode,
+                    LaunchData = resolution.Target.LaunchData,
                     UserId = resolution.FollowUserId,
                     AuthTicket = authTicket,
                     RobloxLocale = effectiveLocale ?? "en_us",

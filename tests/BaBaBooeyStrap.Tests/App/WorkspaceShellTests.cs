@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using WindowState = System.Windows.WindowState;
 using System.Windows.Media;
 using BaBaBooeyStrap.App.Services;
 using BaBaBooeyStrap.App.ViewModels;
@@ -17,6 +18,48 @@ namespace BaBaBooeyStrap.Tests.App;
 [Collection("GlobalPathsIsolation")]
 public class WorkspaceShellTests
 {
+    [Fact]
+    public async Task CloseToTray_OnlyHidesWindowOnClose()
+    {
+        await StaWpfRunner.RunAsync(() =>
+        {
+            using var paths = new TestSandboxPaths();
+            using var tray = new NotifyIconWrapper(headlessMode: true);
+            var settings = new JsonManager<Settings>(paths.SettingsFile);
+            settings.Prop.MinimizeToTray = true;
+            var state = new JsonManager<State>(paths.StateFile);
+            var vm = new MainWindowViewModel(settings.Prop, paths: paths, stateManager: state, settingsManager: settings);
+            var window = new MainWindow(vm, settings, state, tray, paths: paths, skipWebViewInit: true)
+            {
+                ShowActivated = false,
+                Left = -8000,
+                Top = -8000
+            };
+            try
+            {
+                window.Show();
+                StaWpfRunner.PumpDispatcher();
+                window.WindowState = WindowState.Minimized;
+                StaWpfRunner.PumpDispatcher();
+                window.WindowState.Should().Be(WindowState.Minimized);
+                window.IsVisible.Should().BeTrue();
+                tray.IsWindowVisible.Should().BeTrue();
+
+                window.WindowState = WindowState.Normal;
+                window.Close();
+                StaWpfRunner.PumpDispatcher();
+                window.IsVisible.Should().BeFalse();
+                tray.IsWindowVisible.Should().BeFalse();
+                tray.IsTrayActive.Should().BeTrue();
+            }
+            finally
+            {
+                window.ForceClose();
+            }
+            return Task.CompletedTask;
+        });
+    }
+
     [Theory]
     [InlineData(680, 520)]
     [InlineData(1180, 760)]

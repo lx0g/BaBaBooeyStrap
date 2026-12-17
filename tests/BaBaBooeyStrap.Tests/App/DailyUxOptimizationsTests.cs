@@ -1,3 +1,4 @@
+using BaBaBooeyStrap.Tests.Tier1_FeatureCoverage.Infrastructure;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -342,10 +343,7 @@ public sealed class DailyUxOptimizationsTests : IDisposable
     [Fact]
     public void DiagnosticsService_ResetClearAndExportZip_WorksSafelyWithoutExposingAccounts()
     {
-        var paths = new PathProvider(_tempDir);
-        paths.EnsureDirectoriesExist();
-        Directory.CreateDirectory(paths.RobloxLogs);
-        Directory.CreateDirectory(paths.RobloxCache);
+        using var paths = new TestSandboxPaths();
         Directory.CreateDirectory(Path.Combine(paths.RobloxCache, "http"));
 
         // Plant sensitive account file + logs + caches + fastflags

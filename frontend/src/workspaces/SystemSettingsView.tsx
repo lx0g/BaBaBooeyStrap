@@ -383,7 +383,7 @@ export function SystemSettingsView({
                   onChange={(v) => void onPatch({ minimizeToTray: v })}
                   skin={skin}
                   intensity={intensity}
-                  label={isZh ? '關閉時縮小至系統托盤' : 'Minimize to Tray'}
+                  label={isZh ? '關閉時縮小至系統托盤' : 'Close to Tray'}
                 />
                 <SpringSwitch
                   checked={state.appearance.showLauncherTrayIcon}

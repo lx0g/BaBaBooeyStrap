@@ -1,3 +1,4 @@
+using BaBaBooeyStrap.Core.Launch;
 using BaBaBooeyStrap.Core.Models.Enums;
 
 namespace BaBaBooeyStrap.Core.Models;
@@ -52,6 +53,11 @@ public class LaunchSettings
         ParseArgs(Args);
     }
 
+    private static bool IsPlayerArgument(string token) =>
+        token.StartsWith("roblox:", StringComparison.OrdinalIgnoreCase) ||
+        token.StartsWith("roblox-player:", StringComparison.OrdinalIgnoreCase) ||
+        LaunchTargetParser.IsTrustedWebLink(token);
+
     private void ParseArgs(string[] args)
     {
         if (args.Length == 0) return;
@@ -81,8 +87,7 @@ public class LaunchSettings
 
         int start = 0;
         string first = args[0];
-        if (first.StartsWith("roblox:", StringComparison.OrdinalIgnoreCase) ||
-            first.StartsWith("roblox-player:", StringComparison.OrdinalIgnoreCase))
+        if (IsPlayerArgument(first))
         {
             RobloxLaunchMode = LaunchMode.Player;
             RobloxLaunchArgs = first;
@@ -114,8 +119,7 @@ public class LaunchSettings
 
             if (!token.StartsWith('-'))
             {
-                if ((token.StartsWith("roblox:", StringComparison.OrdinalIgnoreCase) ||
-                     token.StartsWith("roblox-player:", StringComparison.OrdinalIgnoreCase)) &&
+                if (IsPlayerArgument(token) &&
                     RobloxLaunchMode == LaunchMode.None &&
                     string.IsNullOrEmpty(RobloxLaunchArgs))
                 {

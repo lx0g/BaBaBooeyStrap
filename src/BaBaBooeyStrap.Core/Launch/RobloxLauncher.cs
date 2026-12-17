@@ -287,6 +287,8 @@ public class RobloxLauncher : IRobloxLauncher, IDisposable
             PlaceId = resolution.PlaceId,
             JobId = resolution.JobId,
             LinkCode = resolution.LinkCode,
+            AccessCode = resolution.Target.AccessCode,
+            LaunchData = resolution.Target.LaunchData,
             UserId = resolution.FollowUserId,
             AuthTicket = authTicket,
             LaunchTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
@@ -416,12 +418,20 @@ public class RobloxLauncher : IRobloxLauncher, IDisposable
             return true;
         }
 
-        if (normalizedArgs.StartsWith("roblox-player:", StringComparison.OrdinalIgnoreCase) ||
+        var candidate = normalizedArgs.TrimStart();
+        if (candidate.StartsWith("https:", StringComparison.OrdinalIgnoreCase) ||
+            candidate.StartsWith("http:", StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Invalid or unsupported Roblox web link.";
+            return false;
+        }
+
+        if (candidate.StartsWith("roblox://", StringComparison.OrdinalIgnoreCase) ||
+            candidate.StartsWith("roblox-player:", StringComparison.OrdinalIgnoreCase) ||
             normalizedArgs.StartsWith("roblox-studio:", StringComparison.OrdinalIgnoreCase) ||
             normalizedArgs.StartsWith("roblox-studio-auth:", StringComparison.OrdinalIgnoreCase))
         {
-            if (normalizedArgs.Any(ch => char.IsWhiteSpace(ch) || char.IsControl(ch) || ch == '"') ||
-                normalizedArgs.Length > PlaceLauncherUriBuilder.MaxLaunchUriLength)
+            if (!LaunchTargetParser.IsSafeProtocolUri(normalizedArgs))
             {
                 error = "Launch protocol URI contains unsafe or invalid characters.";
                 return false;

@@ -119,7 +119,7 @@ class UiBridgeClient {
     const isZh = navigator.language.toLowerCase().startsWith('zh');
     this.mockState = {
       needsOnboarding: false,
-      appVersion: '2.1.5',
+      appVersion: '2.1.6',
       runtimeInfo: '.NET 8.0 | win-x64 | WebView2 Showcase',
       paths: {
         base: 'C:\\Users\\Player\\AppData\\Local\\BaBaBooeyStrap',
@@ -178,7 +178,7 @@ class UiBridgeClient {
           cleanRobloxCrashDumps: false,
           cleanerStatusText: '142 MB ready to reclaim',
           isCleaning: false,
-          appUpdateStatusText: 'Up to date (2.1.5)',
+          appUpdateStatusText: 'Up to date (2.1.6)',
           isCheckingAppUpdate: false,
           liveLogs: [
             '[17:04:11] [INFO] Core.Bootstrapper: CDN mirror setup.rbxcdn.com selected (14ms)',

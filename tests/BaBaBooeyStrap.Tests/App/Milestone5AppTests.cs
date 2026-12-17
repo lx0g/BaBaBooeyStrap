@@ -1,3 +1,4 @@
+using LauncherApp = BaBaBooeyStrap.App.App;
 using System.Diagnostics;
 using System.IO;
 using BaBaBooeyStrap.App.Models;
@@ -94,9 +95,43 @@ public sealed class Milestone5AppTests : IDisposable
         result.ErrorMessage.Should().Contain("RobloxPlayerBeta.exe");
     }
 
-    [Fact]
-    public async Task CoreRobloxLauncher_NormalizesRobloxDeepLink_AndInvokesProcessStarter()
+    private const string Start = "roblox://experiences/start?";
+    private const string Share = "roblox://navigation/share_links?code=abc&type=Server";
+    private const string Browser = "roblox-player:1+launchmode:play+gameinfo:ticket+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3FplaceId%3D42";
+
+    [Theory]
+    [InlineData("https://www.roblox.com/games/42/name", Start + "placeId=42")]
+    [InlineData("http://roblox.com/games/42?privateServerLinkCode=vip", Start + "placeId=42&linkCode=vip")]
+    [InlineData("https://web.roblox.com/games/42?gameInstanceId=job", Start + "placeId=42&gameInstanceId=job")]
+    [InlineData("https://www.roblox.com/share?code=abc&type=Server", Share)]
+    [InlineData("https://ro.blox.com/share?code=abc&type=Server", Share)]
+    [InlineData("https://ro.blox.com/games/42?accessCode=x&launchData=a%26b", Start + "placeId=42&accessCode=x&launchData=a%26b")]
+    [InlineData("roblox://placeId=42&gameInstanceId=job", Start + "placeId=42&gameInstanceId=job")]
+    [InlineData("roblox://placeId=12345", Start + "placeId=12345")]
+    [InlineData("roblox://?userId=123", Start + "userId=123")]
+    [InlineData(Start + "placeId=42&privateServerLinkCode=abc", Start + "placeId=42&linkCode=abc")]
+    [InlineData(Share, Share)]
+    [InlineData(Browser, Browser)]
+    public async Task ExternalLinks_RouteToPlayerAndSpawnWithOneArgument(string input, string expected)
     {
+        foreach (string[] args in new string[][] { [input], ["-quiet", input], ["-player", input] })
+        {
+            var cli = new LaunchSettings(args);
+            cli.RobloxLaunchMode.Should().Be(LaunchMode.Player);
+            cli.RobloxLaunchArgs.Should().Be(input);
+            LauncherApp.ResolveCliStartupAction(cli).Should().Be(LauncherApp.CliStartupAction.LaunchPlayer);
+        }
+
+        RobloxLauncher.NormalizeLaunchArgs(input).Should().Be(expected);
+        var target = LaunchTargetParser.ParseTargetFromUri(input);
+        if (input == Browser)
+            LauncherApp.ResolveExternalLinkLaunchTarget(input).Should().BeNull();
+        else
+        {
+            LauncherApp.ResolveExternalLinkLaunchTarget(input).Should().Be(target);
+            target.Should().Be(LaunchTargetParser.ParseTargetFromUri(expected));
+        }
+
         var paths = new PathProvider(_tempDir);
         string versionDir = paths.GetVersionDirectory("version-test123");
         Directory.CreateDirectory(versionDir);
@@ -112,16 +147,15 @@ public sealed class Milestone5AppTests : IDisposable
                 return null;
             });
 
-        var settings = new LaunchSettings(["roblox://experiences/start?placeId=1818"]);
+        var settings = new LaunchSettings([input]);
         var result = await launcher.LaunchPlayerAsync(settings);
 
         result.Success.Should().BeTrue();
-        result.Target.PlaceId.Should().Be(1818);
-        result.LaunchUri.Should().StartWith("roblox-player:1+launchmode:play");
+        result.Target.Should().Be(target);
         capturedPsi.Should().NotBeNull();
         capturedPsi!.FileName.Should().Be(fakeExe);
         capturedPsi.Arguments.Should().BeEmpty();
-        capturedPsi.ArgumentList.Should().Contain(a => a.Contains("roblox-player:1+launchmode:play"));
+        capturedPsi.ArgumentList.Should().Equal(expected);
     }
 
     [Fact]
@@ -156,6 +190,86 @@ public sealed class Milestone5AppTests : IDisposable
         account.LastLaunchedAt.Should().NotBeNull();
         capturedPsi.Should().NotBeNull();
         capturedPsi!.ArgumentList.Should().Contain(a => a.Contains("gameinfo:TICKET_OK"));
+    }
+
+    [Fact]
+    public void ParsedTarget_PreservesJoinFields()
+    {
+        var target = LaunchTargetParser.ParseTargetFromUri(Start +
+            "placeId=42&gameInstanceId=job&linkCode=link&accessCode=vip&launchData=a%2Bb");
+        target.Should().Be(new LaunchTarget(LaunchTargetKind.PrivateServer, 42, "job", "link",
+            AccessCode: "vip", LaunchData: "a+b"));
+        LaunchTargetParser.ParseTargetFromUri(Share).Should().Be(new LaunchTarget(LaunchTargetKind.ShareLink, null, ShareCode: "abc"));
+        LaunchTargetParser.ParseTargetFromUri("roblox://?userId=123").Should().Be(new LaunchTarget(LaunchTargetKind.FollowUser, null, UserId: 123));
+    }
+
+    [Theory]
+    [InlineData("https://evil.example.com/games/123")]
+    [InlineData("https://roblox.com.evil.example/games/123")]
+    [InlineData("https://evilroblox.com/games/123")]
+    [InlineData("https://roblox.com@evil.example/games/123")]
+    [InlineData("https://evil.example@roblox.com/games/123")]
+    [InlineData("https://www.roblox.com/games/123 --app")]
+    public void UntrustedUrls_AreNotPositionalLaunches(string input)
+    {
+        new LaunchSettings([input]).RobloxLaunchMode.Should().Be(LaunchMode.None);
+        LauncherApp.ResolveExternalLinkLaunchTarget(input).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task UnsafePlayerArguments_NeverStartAProcess()
+    {
+        var paths = new PathProvider(_tempDir);
+        var version = Directory.CreateDirectory(paths.GetVersionDirectory("version-test"));
+        File.WriteAllBytes(Path.Combine(version.FullName, "RobloxPlayerBeta.exe"), []);
+        bool started = false;
+        var launcher = new RobloxLauncher(paths, processStarter: _ => { started = true; return null; });
+        foreach (var input in new[] { "https://evil.example.com/games/123", Start + "placeId=42 --app", " " + Start + "placeId=42",
+            Start + "placeId=42\"", Start + "placeId=42\n", Start + "placeId=42&x=" + new string('x', PlaceLauncherUriBuilder.MaxLaunchUriLength) })
+        {
+            var settings = new LaunchSettings(["-install", "-watcher", "-uninstall", "-player", input]);
+            settings.InstallFlag.Active.Should().BeFalse();
+            settings.WatcherFlag.Active.Should().BeFalse();
+            settings.UninstallFlag.Active.Should().BeFalse();
+            LauncherApp.ResolveExternalLinkLaunchTarget(input).Should().BeNull();
+            (await launcher.LaunchPlayerAsync(settings)).Success.Should().BeFalse();
+        }
+        started.Should().BeFalse();
+    }
+
+    [Fact]
+    public void AccountSelection_PrefersUsablePrimaryThenFirstUsableAccount()
+    {
+        var empty = new RobloxAccount { IsPrimary = true, Cookie = " " };
+        var first = new RobloxAccount { Cookie = "first" };
+        var other = new RobloxAccount { Cookie = "other" };
+        var primary = new RobloxAccount { Cookie = "primary", IsPrimary = true };
+        LauncherApp.SelectPrimaryLaunchAccount([empty, first, primary]).Should().BeSameAs(primary);
+        LauncherApp.SelectPrimaryLaunchAccount([empty, first, other]).Should().BeSameAs(first);
+        LauncherApp.SelectPrimaryLaunchAccount([empty]).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task AccountLaunch_PreservesPrivateAccessCodeAndLaunchData()
+    {
+        var paths = new PathProvider(_tempDir);
+        var version = Directory.CreateDirectory(paths.GetVersionDirectory("version-private"));
+        File.WriteAllBytes(Path.Combine(version.FullName, "RobloxPlayerBeta.exe"), []);
+        ProcessStartInfo? captured = null;
+        var launcher = new RobloxLauncher(paths, new StubAuthService(), processStarter: psi =>
+        {
+            captured = psi;
+            return null;
+        });
+
+        var target = RobloxLauncher.ParseTargetFromUri("roblox://experiences/start?placeId=42&accessCode=vip&launchData=a%26b");
+        var result = await launcher.LaunchAccountAsync(new RobloxAccount { Cookie = "fake" }, target);
+
+        result.Success.Should().BeTrue();
+        var parsed = PlaceLauncherUriBuilder.Parse(captured!.ArgumentList.Single());
+        parsed.AccessCode.Should().Be("vip");
+        parsed.LaunchData.Should().Be("a&b");
+        parsed.AuthTicket.Should().Be("TICKET_OK");
     }
 
     [Fact]

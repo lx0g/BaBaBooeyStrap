@@ -10,5 +10,6 @@ public sealed record LaunchTarget(
     string? ShareCode = null,
     long? UserId = null,
     string? Username = null,
-    string? AccessCode = null
+    string? AccessCode = null,
+    string? LaunchData = null
 );

@@ -120,16 +120,6 @@ public partial class MainWindow : Window
             RootHostGrid.Margin = WindowState == System.Windows.WindowState.Maximized
                 ? new Thickness(7)
                 : new Thickness(0);
-
-            if (WindowState == System.Windows.WindowState.Minimized &&
-                ViewModel.WindowIntegrations.MinimizeToTray &&
-                _trayWrapper != null)
-            {
-                PersistWindowBounds();
-                Hide();
-                SuspendWebViewForTray();
-                _trayWrapper.MinimizeToTray();
-            }
         };
 
         Closed += (_, _) =>
