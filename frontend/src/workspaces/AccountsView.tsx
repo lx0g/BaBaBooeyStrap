@@ -138,6 +138,20 @@ export function AccountsView({
     }, 320);
   };
 
+  const flushDraftBeforeLaunch = async () => {
+    if (draftSyncTimerRef.current !== null) {
+      window.clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
+    if (targetInputDraft !== state.accounts.launchTargetInput || jobIdDraft !== state.accounts.launchJobId) {
+      await onInvoke('targets.setDraft', {
+        targetInput: targetInputDraft,
+        jobId: state.accounts.isFollowUserTargetMode ? '' : jobIdDraft,
+        followUserMode: state.accounts.isFollowUserTargetMode,
+      });
+    }
+  };
+
   const handleLaunchResponse = (res: unknown) => {
     if (res && typeof res === 'object' && (res as { needsTarget?: boolean }).needsTarget) {
       setHighlightTargetInput(true);
@@ -548,6 +562,7 @@ export function AccountsView({
                 type="button"
                 disabled={state.accounts.isLaunching}
                 onClick={async () => {
+                  await flushDraftBeforeLaunch();
                   onIgniteLaunch();
                   const res = await onInvoke('launch.selectedAccounts');
                   handleLaunchResponse(res);
@@ -680,6 +695,7 @@ export function AccountsView({
                     type="button"
                     disabled={state.accounts.isLaunching}
                     onClick={async () => {
+                      await flushDraftBeforeLaunch();
                       onIgniteLaunch();
                       const res = await onInvoke('launch.account', { accountId: acc.id });
                       handleLaunchResponse(res);

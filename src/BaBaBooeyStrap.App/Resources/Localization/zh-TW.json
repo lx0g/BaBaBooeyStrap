@@ -1123,5 +1123,7 @@
   "Str_SoundPack_Empty_Desc": "將跳躍、腳步與起身音效替換為靜音。",
   "Str_SoundPack_Custom_Desc": "使用 Modifications 資料夾或模組包內的自訂音效檔案。",
   "Str_V2_SelectTargetFirst": "請先選擇或輸入要加入的遊戲目標。",
-  "Str_V2_NoHopServerFound": "找不到可用的公開伺服器（可能受 Roblox 限流或伺服器皆滿）。"
+  "Str_V2_NoHopServerFound": "找不到可用的公開伺服器（可能受 Roblox 限流或伺服器皆滿）。",
+  "Str_Launch_AuthFallbackNoticeFormat": "帳號「{0}」的 Cookie 遭到 Roblox 拒絕（{1}，可能已過期或受帳號工作階段保護限制），已自動改用本機 Roblox 用戶端直接加入遊戲。",
+  "Str_Launch_AuthRejectedHintFormat": "帳號「{0}」驗證失敗（{1}）：Cookie 可能已失效或受 Roblox 帳號工作階段保護（HBA）限制，請重新登入更新 Cookie。"
 }

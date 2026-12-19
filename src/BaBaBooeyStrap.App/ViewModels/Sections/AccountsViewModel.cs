@@ -367,7 +367,7 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         return (importedAccounts, importedTargets);
     }
 
-    public Task<LaunchResult?> LaunchSelectedAccountAsync(CancellationToken ct = default)
+    public Task<LaunchResult?> LaunchSelectedAccountAsync(CancellationToken ct = default, bool allowNativeFallback = true)
     {
         if (Launch.IsLaunching)
         {
@@ -380,7 +380,7 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
                   ?? new AccountItem(SelectedAccount)
                 : null);
 
-        return Launch.LaunchSelectedAccountAsync(targetItem, ct);
+        return Launch.LaunchSelectedAccountAsync(targetItem, ct, allowNativeFallback);
     }
 
     public async Task<LaunchResult?> LaunchSelectedFromUiAsync(CancellationToken ct = default)

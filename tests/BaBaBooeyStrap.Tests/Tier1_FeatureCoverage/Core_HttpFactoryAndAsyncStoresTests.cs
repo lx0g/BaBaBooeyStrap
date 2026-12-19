@@ -95,7 +95,7 @@ public sealed class Core_HttpFactoryAndAsyncStoresTests
 
         user.Name.Should().Be("FactoryUser");
         mirror.Should().Be("https://setup.rbxcdn.com");
-        updateService.CurrentVersion.Should().Be(new Version(2, 1, 6, 0));
+        updateService.CurrentVersion.Should().Be(new Version(2, 1, 7, 0));
     }
 
     [Fact]

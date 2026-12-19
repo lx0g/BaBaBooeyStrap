@@ -682,15 +682,16 @@ public partial class App : Application
             forceDisableMultiInstance: false);
     }
 
-    private async Task ExecuteAccountLaunchAsync(
+    private async Task<LaunchResult?> ExecuteAccountLaunchAsync(
         RobloxAccount account,
         string rawTarget,
         string? jobId,
         bool quietMode,
         bool forceDisableMultiInstance,
-        LaunchTarget? target = null)
+        LaunchTarget? target = null,
+        bool suppressAuthFailureDialog = false)
     {
-        if (_services?.Orchestrator == null) return;
+        if (_services?.Orchestrator == null) return null;
 
         var orchestrator = _services.Orchestrator;
         var settingsManager = _services.SettingsManager;
@@ -890,17 +891,20 @@ public partial class App : Application
                 accountStore.UpdateLastLaunchedAt(account.Id, launchedAt);
                 _mainWindow?.ViewModel.AccountManagement.ReloadAccounts();
             }
-            else if (!quietMode)
+            else if (!quietMode && !(suppressAuthFailureDialog && ShouldFallbackToNativeDirectLaunch(result)))
             {
                 FluentDialogService.ShowWarning(
                     LocalizationService.Instance.GetString("Str_Dialog_LaunchErrorTitle"),
                     result.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback"));
             }
+
+            return result;
         }
         catch (OperationCanceledException)
         {
             dialog?.CloseBootstrapper();
             Logger.InfoStatic("App.ExecuteAccountLaunchAsync", "Quick launch cancelled by user.");
+            return null;
         }
         catch (Exception ex)
         {
@@ -912,6 +916,7 @@ public partial class App : Application
                     LocalizationService.Instance.GetString("Str_Dialog_LaunchErrorTitle"),
                     ex.Message);
             }
+            return null;
         }
         finally
         {
@@ -1196,6 +1201,9 @@ public partial class App : Application
         }
     }
 
+    internal static bool ShouldFallbackToNativeDirectLaunch(LaunchResult? result) =>
+        result is { Success: false, AuthHttpStatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden };
+
     internal static RobloxAccount? SelectPrimaryLaunchAccount(IReadOnlyList<RobloxAccount> accounts) =>
         accounts.FirstOrDefault(a => a.IsPrimary && !string.IsNullOrWhiteSpace(a.Cookie)) ??
         accounts.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a.Cookie));
@@ -1237,8 +1245,27 @@ public partial class App : Application
             ResolveExternalLinkLaunchTarget(launchSettings.RobloxLaunchArgs) is { } target &&
             SelectPrimaryLaunchAccount(_services.AccountStore.LoadAll()) is { } account)
         {
-            await ExecuteAccountLaunchAsync(account, launchSettings.RobloxLaunchArgs, target.JobId,
-                launchSettings.QuietFlag.Active, launchSettings.NoHoldFlag.Active, target);
+            var accountResult = await ExecuteAccountLaunchAsync(account, launchSettings.RobloxLaunchArgs, target.JobId,
+                launchSettings.QuietFlag.Active, launchSettings.NoHoldFlag.Active, target, suppressAuthFailureDialog: true);
+            if (ShouldFallbackToNativeDirectLaunch(accountResult))
+            {
+                Logger.WarnStatic("App.ExternalLink",
+                    $"Account '{account.Username}' auth rejected ({accountResult!.AuthHttpStatusCode}); falling back to native Roblox protocol launch.");
+                _mainWindow?.ViewModel.AccountManagement.AccountItems
+                    .FirstOrDefault(i => i.Id == account.Id)
+                    ?.SetCookieHealth(ViewModels.AccountCookieHealth.Invalid, accountResult.ErrorMessage);
+                if (!launchSettings.QuietFlag.Active)
+                {
+                    _services.TrayWrapper?.ShowBalloonNotification(
+                        LocalizationService.Instance.GetString("Str_Dialog_LaunchErrorTitle"),
+                        LocalizationService.Instance.Format(
+                            "Str_Launch_AuthFallbackNoticeFormat",
+                            account.Username,
+                            accountResult.AuthHttpStatusCode));
+                }
+
+                await LaunchDirectWithDialogAsync(launchSettings);
+            }
         }
         else
         {

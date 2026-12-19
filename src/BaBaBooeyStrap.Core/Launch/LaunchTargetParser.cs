@@ -68,8 +68,9 @@ internal static partial class LaunchTargetParser
                 // Legacy roblox://placeId=... has no authority or question mark.
                 string body = launchUri["roblox://".Length..].Split('#', 2)[0];
                 int separator = body.IndexOf('?');
-                string path = separator < 0 ? string.Empty : body[..separator];
-                var query = HttpUtility.ParseQueryString(body[(separator + 1)..]);
+                string path = (separator < 0 ? string.Empty : body[..separator]).TrimEnd('/');
+                string queryText = separator < 0 ? body.TrimEnd('/') : body[(separator + 1)..];
+                var query = HttpUtility.ParseQueryString(queryText);
                 long.TryParse(query["placeId"], out long placeId);
                 return ParseQueryTarget(query, placeId,
                     path.Equals("navigation/share_links", StringComparison.OrdinalIgnoreCase));
@@ -171,6 +172,26 @@ internal static partial class LaunchTargetParser
             return new LaunchTarget(LaunchTargetKind.Standard, rawPlaceId);
         }
 
+        if (trimmed.StartsWith("roblox://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("roblox-player:1+", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!IsSafeProtocolUri(trimmed))
+            {
+                throw new ArgumentException($"Invalid or unsafe Roblox protocol URL: '{input}'.", nameof(input));
+            }
+
+            var parsedProto = ParseTargetFromUri(trimmed);
+            if (parsedProto.PlaceId is > 0 ||
+                parsedProto.UserId is > 0 ||
+                !string.IsNullOrWhiteSpace(parsedProto.ShareCode) ||
+                !string.IsNullOrWhiteSpace(parsedProto.JobId))
+            {
+                return parsedProto;
+            }
+
+            throw new ArgumentException($"Invalid or incomplete Roblox protocol URL: '{input}'.", nameof(input));
+        }
+
         var normalizedInput = trimmed.StartsWith("/", StringComparison.Ordinal)
             ? $"https://www.roblox.com{trimmed}"
             : trimmed;
@@ -187,9 +208,33 @@ internal static partial class LaunchTargetParser
         }
 
         var query = HttpUtility.ParseQueryString(uri.Query);
+        long? extractedPlaceId = ExtractPlaceId(uri, query);
+        bool isSharePath = uri.AbsolutePath.Contains("/share", StringComparison.OrdinalIgnoreCase);
 
-        return ParseQueryTarget(query, ExtractPlaceId(uri, query),
-            uri.AbsolutePath.Contains("/share", StringComparison.OrdinalIgnoreCase));
+        if (uri.Host.Equals("ro.blox.com", StringComparison.OrdinalIgnoreCase) &&
+            extractedPlaceId == null &&
+            !isSharePath)
+        {
+            foreach (var key in new[] { "af_dp", "af_web_dp" })
+            {
+                string? unwrapped = query[key];
+                if (!string.IsNullOrWhiteSpace(unwrapped) &&
+                    IsSafeProtocolUri(unwrapped) &&
+                    (unwrapped.StartsWith("roblox://", StringComparison.OrdinalIgnoreCase) || IsTrustedWebLink(unwrapped)))
+                {
+                    var unwrappedTarget = ParseTargetFromUri(unwrapped);
+                    if (unwrappedTarget.PlaceId is > 0 ||
+                        unwrappedTarget.UserId is > 0 ||
+                        !string.IsNullOrWhiteSpace(unwrappedTarget.ShareCode) ||
+                        !string.IsNullOrWhiteSpace(unwrappedTarget.JobId))
+                    {
+                        return unwrappedTarget;
+                    }
+                }
+            }
+        }
+
+        return ParseQueryTarget(query, extractedPlaceId, isSharePath);
     }
 
     private static LaunchTarget ParseQueryTarget(NameValueCollection query, long? placeId, bool isShare)

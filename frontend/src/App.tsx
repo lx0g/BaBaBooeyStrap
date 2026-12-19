@@ -223,6 +223,8 @@ export function App() {
 
           if (method.startsWith('launch.') && typeof maybeObj.error === 'string' && maybeObj.error) {
             notify(maybeObj.error, maybeObj.needsTarget ? 'warning' : 'error');
+          } else if (method.startsWith('launch.') && typeof maybeObj.warning === 'string' && maybeObj.warning) {
+            notify(maybeObj.warning, 'warning');
           }
         }
         return res;

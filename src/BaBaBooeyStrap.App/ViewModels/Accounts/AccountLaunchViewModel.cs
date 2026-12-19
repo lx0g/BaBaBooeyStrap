@@ -133,7 +133,8 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
 
     public async Task<LaunchResult?> LaunchSelectedAccountAsync(
         AccountItem? targetItem,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool allowNativeFallback = true)
     {
         if (_launcher == null && _concreteCoordinator != null && ProtocolUriLauncher == null)
         {
@@ -179,13 +180,68 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
                     return new LaunchResult(false, string.Empty, parsedTarget, DateTimeOffset.UtcNow, null, uriError);
                 }
 
+                if (ProtocolUriLauncher != null)
+                {
+                    IsLaunching = true;
+                    try
+                    {
+                        var protoResult = ProtocolUriLauncher(protocolUri, parsedTarget);
+                        if (protoResult.Success)
+                        {
+                            AppendActivityLog($"Joined target via Roblox protocol ({parsedTarget.Kind}).");
+                        }
+                        else if (!string.IsNullOrWhiteSpace(protoResult.ErrorMessage))
+                        {
+                            AppendActivityLog(protoResult.ErrorMessage);
+                        }
+                        return protoResult;
+                    }
+                    finally
+                    {
+                        IsLaunching = false;
+                        _refreshRunningInstances();
+                        _refreshMultiInstanceStatus();
+                    }
+                }
+
+                if (_concreteCoordinator != null && _launcher != null)
+                {
+                    var nativeSettings = new LaunchSettings([protocolUri]);
+                    var execution = await _concreteCoordinator.LaunchAsync(
+                        new LaunchRequest(LaunchSettings: nativeSettings, Target: parsedTarget, RawTargetInput: rawTarget, JobId: parsedTarget.JobId),
+                        async (_, token) =>
+                        {
+                            IsLaunching = true;
+                            try
+                            {
+                                await using var session = await _globalSettingsGuard.BeginLaunchSessionAsync(token).ConfigureAwait(false);
+                                var nativeResult = await LaunchDirectNativeTargetAsync(parsedTarget, rawTarget, skipDeploymentCheck: false, token).ConfigureAwait(false);
+                                if (nativeResult.Success)
+                                {
+                                    AppendActivityLog($"Joined target via Roblox protocol ({parsedTarget.Kind}).");
+                                }
+                                else if (!string.IsNullOrWhiteSpace(nativeResult.ErrorMessage))
+                                {
+                                    AppendActivityLog(nativeResult.ErrorMessage);
+                                }
+                                return new LaunchExecutionResult(nativeResult.Success, nativeResult, nativeResult.ProcessId, nativeResult.ErrorMessage);
+                            }
+                            finally
+                            {
+                                IsLaunching = false;
+                                _refreshRunningInstances();
+                                _refreshMultiInstanceStatus();
+                            }
+                        },
+                        ct).ConfigureAwait(false);
+
+                    return execution.LaunchResult;
+                }
+
                 IsLaunching = true;
                 try
                 {
-                    var protoResult = ProtocolUriLauncher != null
-                        ? ProtocolUriLauncher(protocolUri, parsedTarget)
-                        : LaunchViaShellProtocolUri(protocolUri, parsedTarget);
-
+                    var protoResult = await LaunchDirectNativeTargetAsync(parsedTarget, rawTarget, skipDeploymentCheck: false, ct).ConfigureAwait(false);
                     if (protoResult.Success)
                     {
                         AppendActivityLog($"Joined target via Roblox protocol ({parsedTarget.Kind}).");
@@ -242,9 +298,42 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
             }
         }
 
-        var batchResult = await LaunchAccountsSequentiallyCoreAsync([targetItem], ct).ConfigureAwait(false);
+        var batchResult = await LaunchAccountsSequentiallyCoreAsync([targetItem], ct, allowNativeFallback).ConfigureAwait(false);
         return batchResult.LastResult;
     }
+
+    private async Task<LaunchResult> LaunchDirectNativeTargetAsync(
+        LaunchTarget parsedTarget,
+        string rawTarget,
+        bool skipDeploymentCheck,
+        CancellationToken ct)
+    {
+        if (!TryBuildRobloxProtocolJoinUri(parsedTarget, out string protocolUri, out string? uriError, rawTarget))
+        {
+            return new LaunchResult(false, string.Empty, parsedTarget, DateTimeOffset.UtcNow, null, uriError);
+        }
+
+        if (ProtocolUriLauncher != null)
+        {
+            return ProtocolUriLauncher(protocolUri, parsedTarget);
+        }
+
+        var nativeSettings = new LaunchSettings([protocolUri]);
+        if (_launcher is BootstrapperOrchestrator orch)
+        {
+            return await orch.LaunchPlayerDirectAsync(nativeSettings, null, null, skipDeploymentCheck, ct).ConfigureAwait(false);
+        }
+
+        if (_launcher != null)
+        {
+            return await _launcher.LaunchPlayerAsync(nativeSettings, ct).ConfigureAwait(false);
+        }
+
+        return LaunchViaShellProtocolUri(protocolUri, parsedTarget);
+    }
+
+    private static bool IsAuthRejection(System.Net.HttpStatusCode? statusCode) =>
+        statusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden;
 
     internal static bool TryBuildRobloxProtocolJoinUri(LaunchTarget target, out string uri, out string? error, string? rawTarget = null)
     {
@@ -259,17 +348,29 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
                 {
                     uri += $"&gameInstanceId={Uri.EscapeDataString(target.JobId)}";
                 }
+                if (!string.IsNullOrWhiteSpace(target.LaunchData))
+                {
+                    uri += $"&launchData={Uri.EscapeDataString(target.LaunchData)}";
+                }
                 return true;
 
             case LaunchTargetKind.PrivateServer when target.PlaceId is > 0:
                 if (!string.IsNullOrWhiteSpace(target.LinkCode))
                 {
                     uri = $"roblox://experiences/start?placeId={target.PlaceId.Value}&linkCode={Uri.EscapeDataString(target.LinkCode)}";
+                    if (!string.IsNullOrWhiteSpace(target.LaunchData))
+                    {
+                        uri += $"&launchData={Uri.EscapeDataString(target.LaunchData)}";
+                    }
                     return true;
                 }
                 if (!string.IsNullOrWhiteSpace(target.AccessCode))
                 {
                     uri = $"roblox://experiences/start?placeId={target.PlaceId.Value}&accessCode={Uri.EscapeDataString(target.AccessCode)}";
+                    if (!string.IsNullOrWhiteSpace(target.LaunchData))
+                    {
+                        uri += $"&launchData={Uri.EscapeDataString(target.LaunchData)}";
+                    }
                     return true;
                 }
                 error = "Private server target is missing link or access code.";
@@ -278,7 +379,7 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
             case LaunchTargetKind.ShareLink:
                 if (!string.IsNullOrWhiteSpace(target.ShareCode))
                 {
-                    uri = $"https://www.roblox.com/share?code={Uri.EscapeDataString(target.ShareCode)}&type=Server";
+                    uri = $"roblox://navigation/share_links?code={Uri.EscapeDataString(target.ShareCode)}&type=Server";
                     return true;
                 }
                 if (!string.IsNullOrWhiteSpace(rawTarget) &&
@@ -326,7 +427,8 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
 
     internal async Task<(int SuccessCount, LaunchResult? LastResult)> LaunchAccountsSequentiallyCoreAsync(
         IReadOnlyList<AccountItem> targets,
-        CancellationToken externalCt)
+        CancellationToken externalCt,
+        bool allowNativeFallback = false)
     {
         if (targets.Count == 0 || (_launcher == null && _concreteCoordinator != null))
         {
@@ -361,7 +463,7 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
                 batchRequest,
                 async (_, token) =>
                 {
-                    batchOutcome = await ExecuteSequentiallyUnderCoordinatorAsync(targets, parsedTarget, token).ConfigureAwait(false);
+                    batchOutcome = await ExecuteSequentiallyUnderCoordinatorAsync(targets, parsedTarget, effectiveTargetInput, allowNativeFallback, token).ConfigureAwait(false);
                     var lr = batchOutcome.LastResult;
                     return new LaunchExecutionResult(
                         batchOutcome.SuccessCount > 0,
@@ -375,13 +477,14 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
         }
 
         // Custom / mock ILaunchCoordinator path: route each account launch through _launchCoordinator.LaunchAsync
-        return await ExecuteViaCustomCoordinatorAsync(targets, parsedTarget, effectiveTargetInput, externalCt).ConfigureAwait(false);
+        return await ExecuteViaCustomCoordinatorAsync(targets, parsedTarget, effectiveTargetInput, allowNativeFallback, externalCt).ConfigureAwait(false);
     }
 
     private async Task<(int SuccessCount, LaunchResult? LastResult)> ExecuteViaCustomCoordinatorAsync(
         IReadOnlyList<AccountItem> targets,
         LaunchTarget parsedTarget,
         string effectiveTargetInput,
+        bool allowNativeFallback,
         CancellationToken externalCt)
     {
         int successCount = 0;
@@ -428,10 +531,51 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
                     }
                     else
                     {
-                        AppendActivityLog(LocalizationService.Instance.Format(
-                            "Str_Accounts_LogLaunchItemFailedFormat",
-                            item.Username,
-                            result.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback")));
+                        var statusCode = result.AuthHttpStatusCode;
+                        if (IsAuthRejection(statusCode))
+                        {
+                            item.SetCookieHealth(AccountCookieHealth.Invalid, result.ErrorMessage);
+                            if (targets.Count == 1 &&
+                                allowNativeFallback &&
+                                (ProtocolUriLauncher != null || _launcher != null) &&
+                                TryBuildRobloxProtocolJoinUri(parsedTarget, out _, out _, effectiveTargetInput))
+                            {
+                                string fallbackNotice = LocalizationService.Instance.Format(
+                                    "Str_Launch_AuthFallbackNoticeFormat",
+                                    item.Username,
+                                    statusCode);
+                                AppendActivityLog(fallbackNotice);
+                                var fallbackResult = await LaunchDirectNativeTargetAsync(
+                                    parsedTarget,
+                                    effectiveTargetInput,
+                                    skipDeploymentCheck: true,
+                                    ct).ConfigureAwait(false);
+                                if (fallbackResult.Success)
+                                {
+                                    lastResult = fallbackResult with { Target = parsedTarget, WarningMessage = fallbackNotice };
+                                    successCount++;
+                                    continue;
+                                }
+
+                                lastResult = fallbackResult with { ErrorMessage = fallbackResult.ErrorMessage ?? fallbackNotice };
+                            }
+                            else
+                            {
+                                string hint = LocalizationService.Instance.Format(
+                                    "Str_Launch_AuthRejectedHintFormat",
+                                    item.Username,
+                                    statusCode);
+                                lastResult = result with { ErrorMessage = hint };
+                                AppendActivityLog(hint);
+                            }
+                        }
+                        else
+                        {
+                            AppendActivityLog(LocalizationService.Instance.Format(
+                                "Str_Accounts_LogLaunchItemFailedFormat",
+                                item.Username,
+                                result.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback")));
+                        }
                     }
                 }
                 finally
@@ -462,6 +606,8 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
     private async Task<(int SuccessCount, LaunchResult? LastResult)> ExecuteSequentiallyUnderCoordinatorAsync(
         IReadOnlyList<AccountItem> targets,
         LaunchTarget parsedTarget,
+        string effectiveTargetInput,
+        bool allowNativeFallback,
         CancellationToken externalCt)
     {
         int successCount = 0;
@@ -658,14 +804,63 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
                         }
                         else
                         {
-                            if (result.AuthHttpStatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                            var statusCode = result.AuthHttpStatusCode;
+                            if (IsAuthRejection(statusCode))
                             {
                                 item.SetCookieHealth(AccountCookieHealth.Invalid, result.ErrorMessage);
+                                if (targets.Count == 1 &&
+                                    allowNativeFallback &&
+                                    TryBuildRobloxProtocolJoinUri(itemTarget, out _, out _, effectiveTargetInput))
+                                {
+                                    string fallbackNotice = LocalizationService.Instance.Format(
+                                        "Str_Launch_AuthFallbackNoticeFormat",
+                                        item.Username,
+                                        statusCode);
+                                    AppendActivityLog(fallbackNotice);
+                                    var fallbackResult = await LaunchDirectNativeTargetAsync(
+                                        itemTarget,
+                                        effectiveTargetInput,
+                                        skipDeploymentCheck: true,
+                                        ct).ConfigureAwait(false);
+                                    if (fallbackResult.Success)
+                                    {
+                                        lastResult = fallbackResult with { Target = itemTarget, WarningMessage = fallbackNotice };
+                                        successCount++;
+                                        launchSucceeded = true;
+                                        if (fallbackResult.ProcessId.HasValue)
+                                        {
+                                            if (isPrimaryItem)
+                                            {
+                                                primaryPids.Add(fallbackResult.ProcessId.Value);
+                                            }
+                                            else
+                                            {
+                                                pidsToProtect.Add(fallbackResult.ProcessId.Value);
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        lastResult = fallbackResult with { ErrorMessage = fallbackResult.ErrorMessage ?? fallbackNotice };
+                                    }
+                                }
+                                else
+                                {
+                                    string hint = LocalizationService.Instance.Format(
+                                        "Str_Launch_AuthRejectedHintFormat",
+                                        item.Username,
+                                        statusCode);
+                                    lastResult = result with { ErrorMessage = hint };
+                                    AppendActivityLog(hint);
+                                }
                             }
-                            AppendActivityLog(LocalizationService.Instance.Format(
-                                "Str_Accounts_LogLaunchItemFailedFormat",
-                                item.Username,
-                                result.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback")));
+                            else
+                            {
+                                AppendActivityLog(LocalizationService.Instance.Format(
+                                    "Str_Accounts_LogLaunchItemFailedFormat",
+                                    item.Username,
+                                    result.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback")));
+                            }
                         }
                     }
                     catch (OperationCanceledException)
@@ -675,12 +870,60 @@ public sealed class AccountLaunchViewModel : ViewModelBase, IDisposable
                     catch (RobloxApiException ex)
                     {
                         string detail = $"{ex.StatusCode}: {ex.Message}";
-                        if (ex.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                        if (IsAuthRejection(ex.StatusCode))
                         {
                             item.SetCookieHealth(AccountCookieHealth.Invalid, detail);
+                            if (targets.Count == 1 &&
+                                allowNativeFallback &&
+                                TryBuildRobloxProtocolJoinUri(itemTarget, out _, out _, effectiveTargetInput))
+                            {
+                                string fallbackNotice = LocalizationService.Instance.Format(
+                                    "Str_Launch_AuthFallbackNoticeFormat",
+                                    item.Username,
+                                    ex.StatusCode);
+                                AppendActivityLog(fallbackNotice);
+                                var fallbackResult = await LaunchDirectNativeTargetAsync(
+                                    itemTarget,
+                                    effectiveTargetInput,
+                                    skipDeploymentCheck: true,
+                                    ct).ConfigureAwait(false);
+                                if (fallbackResult.Success)
+                                {
+                                    lastResult = fallbackResult with { Target = itemTarget, WarningMessage = fallbackNotice };
+                                    successCount++;
+                                    launchSucceeded = true;
+                                    if (fallbackResult.ProcessId.HasValue)
+                                    {
+                                        if (isPrimaryItem)
+                                        {
+                                            primaryPids.Add(fallbackResult.ProcessId.Value);
+                                        }
+                                        else
+                                        {
+                                            pidsToProtect.Add(fallbackResult.ProcessId.Value);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    lastResult = fallbackResult with { ErrorMessage = fallbackResult.ErrorMessage ?? fallbackNotice };
+                                }
+                            }
+                            else
+                            {
+                                string hint = LocalizationService.Instance.Format(
+                                    "Str_Launch_AuthRejectedHintFormat",
+                                    item.Username,
+                                    ex.StatusCode);
+                                lastResult = new LaunchResult(false, string.Empty, itemTarget, DateTimeOffset.UtcNow, null, hint, ex.StatusCode);
+                                AppendActivityLog(hint);
+                            }
                         }
-                        lastResult = new LaunchResult(false, string.Empty, itemTarget, DateTimeOffset.UtcNow, null, ex.Message);
-                        AppendActivityLog(LocalizationService.Instance.Format("Str_Accounts_LogLaunchItemFailedFormat", item.Username, detail));
+                        else
+                        {
+                            lastResult = new LaunchResult(false, string.Empty, itemTarget, DateTimeOffset.UtcNow, null, ex.Message, ex.StatusCode);
+                            AppendActivityLog(LocalizationService.Instance.Format("Str_Accounts_LogLaunchItemFailedFormat", item.Username, detail));
+                        }
                     }
                     catch (Exception ex)
                     {

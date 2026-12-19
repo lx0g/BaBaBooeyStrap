@@ -377,11 +377,13 @@ public sealed class UiBridgeDispatcher : IDisposable
                     {
                         _vm.AccountManagement.SelectedAccountItem = acc;
                     }
-                    var res = await _vm.AccountManagement.LaunchSelectedAccountAsync(ct).ConfigureAwait(true);
+                    var res = await _vm.AccountManagement.LaunchSelectedAccountAsync(ct, allowNativeFallback: true).ConfigureAwait(true);
                     return new
                     {
                         launched = res?.Success == true,
                         error = res?.Success == true ? null : res?.ErrorMessage,
+                        warning = res?.WarningMessage,
+                        fallbackUsed = !string.IsNullOrWhiteSpace(res?.WarningMessage),
                         state = BuildStateSnapshot()
                     };
                 }
@@ -411,11 +413,13 @@ public sealed class UiBridgeDispatcher : IDisposable
                     _vm.AccountManagement.SelectedAccountItem = primaryItem;
                 }
 
-                var res = await _vm.AccountManagement.LaunchSelectedAccountAsync(ct).ConfigureAwait(true);
+                var res = await _vm.AccountManagement.LaunchSelectedAccountAsync(ct, allowNativeFallback: true).ConfigureAwait(true);
                 return new
                 {
                     launched = res?.Success == true,
                     error = res?.Success == true ? null : res?.ErrorMessage,
+                    warning = res?.WarningMessage,
+                    fallbackUsed = !string.IsNullOrWhiteSpace(res?.WarningMessage),
                     state = BuildStateSnapshot()
                 };
             }
@@ -451,11 +455,13 @@ public sealed class UiBridgeDispatcher : IDisposable
                     await CloseExistingInstanceForHopAsync(resolvedAcc, ct).ConfigureAwait(true);
                 }
 
-                var res = await _vm.AccountManagement.LaunchSelectedAccountAsync(ct).ConfigureAwait(true);
+                var res = await _vm.AccountManagement.LaunchSelectedAccountAsync(ct, allowNativeFallback: true).ConfigureAwait(true);
                 return new
                 {
                     launched = res?.Success == true,
                     error = res?.Success == true ? null : res?.ErrorMessage,
+                    warning = res?.WarningMessage,
+                    fallbackUsed = !string.IsNullOrWhiteSpace(res?.WarningMessage),
                     state = BuildStateSnapshot()
                 };
             }
@@ -493,13 +499,16 @@ public sealed class UiBridgeDispatcher : IDisposable
                     };
                 }
 
+                bool allowFallback = item.IsPrimary || _vm.AccountManagement.AccountItems.Count == 1;
                 var (successCount, lastResult) = await _vm.AccountManagement.Launch
-                    .LaunchAccountsSequentiallyCoreAsync([item], ct)
+                    .LaunchAccountsSequentiallyCoreAsync([item], ct, allowNativeFallback: allowFallback)
                     .ConfigureAwait(true);
                 return new
                 {
                     launched = successCount,
                     error = successCount > 0 ? null : (lastResult?.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback")),
+                    warning = lastResult?.WarningMessage,
+                    fallbackUsed = !string.IsNullOrWhiteSpace(lastResult?.WarningMessage),
                     state = BuildStateSnapshot()
                 };
             }
@@ -538,6 +547,8 @@ public sealed class UiBridgeDispatcher : IDisposable
                 {
                     launched,
                     error = launched > 0 ? null : (lastResult?.ErrorMessage ?? LocalizationService.Instance.GetString("Str_Dialog_LaunchFailedFallback")),
+                    warning = (string?)null,
+                    fallbackUsed = false,
                     state = BuildStateSnapshot()
                 };
             }

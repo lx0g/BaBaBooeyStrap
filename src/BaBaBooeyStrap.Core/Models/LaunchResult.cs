@@ -9,5 +9,6 @@ public sealed record LaunchResult(
     DateTimeOffset LaunchedAt,
     int? ProcessId = null,
     string? ErrorMessage = null,
-    HttpStatusCode? AuthHttpStatusCode = null
+    HttpStatusCode? AuthHttpStatusCode = null,
+    string? WarningMessage = null
 );

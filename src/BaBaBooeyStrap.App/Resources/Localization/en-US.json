@@ -1123,5 +1123,7 @@
   "Str_SoundPack_Empty_Desc": "Replace jump, footsteps, and get-up sounds with silent audio.",
   "Str_SoundPack_Custom_Desc": "Use custom audio files from the Modifications folder or mod packs.",
   "Str_V2_SelectTargetFirst": "Please select or enter a game target first.",
-  "Str_V2_NoHopServerFound": "No available public servers found (Roblox may be rate-limiting or servers are full)."
+  "Str_V2_NoHopServerFound": "No available public servers found (Roblox may be rate-limiting or servers are full).",
+  "Str_Launch_AuthFallbackNoticeFormat": "Account '{0}' cookie was rejected by Roblox ({1}; expired or restricted by Account Session Protection). Joined directly using your native Roblox client session instead.",
+  "Str_Launch_AuthRejectedHintFormat": "Account '{0}' authentication failed ({1}). Your Roblox cookie may be expired or restricted by Account Session Protection (HBA) — please update the cookie."
 }

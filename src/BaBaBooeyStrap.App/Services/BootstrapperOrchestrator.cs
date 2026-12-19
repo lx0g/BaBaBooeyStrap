@@ -713,7 +713,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
         }
         catch (RobloxApiException apiEx)
         {
-            _logger.Warn("BootstrapperOrchestrator", $"Failed to resolve target for '{account.Username}': {apiEx.StatusCode} {apiEx.Message}");
+            string detail = string.IsNullOrWhiteSpace(apiEx.ResponseBody) ? string.Empty : $" | Body: {apiEx.ResponseBody}";
+            _logger.Warn("BootstrapperOrchestrator", $"Failed to resolve target for '{account.Username}': {apiEx.StatusCode} {apiEx.Message}{detail}");
             return new LaunchResult(false, string.Empty, target, DateTimeOffset.UtcNow, null, apiEx.Message, apiEx.StatusCode);
         }
         catch (Exception ex)
@@ -795,7 +796,8 @@ public sealed class BootstrapperOrchestrator : IRobloxLauncher, IDisposable
                 }
                 catch (RobloxApiException apiEx)
                 {
-                    _logger.Warn("BootstrapperOrchestrator", $"Auth ticket failed for '{account.Username}': {apiEx.StatusCode} {apiEx.Message}");
+                    string detail = string.IsNullOrWhiteSpace(apiEx.ResponseBody) ? string.Empty : $" | Body: {apiEx.ResponseBody}";
+                    _logger.Warn("BootstrapperOrchestrator", $"Auth ticket failed for '{account.Username}': {apiEx.StatusCode} {apiEx.Message}{detail}");
                     return (null, new LaunchResult(false, string.Empty, resolution.Target, DateTimeOffset.UtcNow, null, apiEx.Message, apiEx.StatusCode));
                 }
                 catch (Exception ex)

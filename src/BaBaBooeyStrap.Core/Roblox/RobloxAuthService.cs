@@ -10,6 +10,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
 {
     private const int MaxJsonResponseBytes = 2 * 1024 * 1024;
     private const int MaxErrorBodyChars = 512;
+    private const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private readonly HttpClient _httpClient;
     private readonly bool _disposeClient;
@@ -90,7 +91,8 @@ public sealed class RobloxAuthService : IRobloxAuthService
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new RobloxApiException(response.StatusCode, $"Failed to generate auth ticket: {response.StatusCode}");
+            string errorBody = await ReadTruncatedErrorAsync(response.Content, ct).ConfigureAwait(false);
+            throw new RobloxApiException(response.StatusCode, $"Failed to generate auth ticket: {response.StatusCode}", errorBody);
         }
 
         // Try extracting from response headers
@@ -236,7 +238,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
         string url = $"https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={userId}&size={safeSize}&format=Png&isCircular={circularStr}";
 
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.Add("User-Agent", "BaBaBooeyStrap/1.0");
+        request.Headers.Add("User-Agent", BrowserUserAgent);
 
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
@@ -289,7 +291,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
 
             string url = $"https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={string.Join(",", chunk)}&size={safeSize}&format=Png&isCircular={circularStr}";
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Add("User-Agent", "BaBaBooeyStrap/1.0");
+            request.Headers.Add("User-Agent", BrowserUserAgent);
 
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
@@ -353,7 +355,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
         });
 
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://users.roblox.com/v1/usernames/users");
-        request.Headers.Add("User-Agent", "BaBaBooeyStrap/1.0");
+        request.Headers.Add("User-Agent", BrowserUserAgent);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
 
@@ -393,7 +395,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
 
         string url = $"https://users.roblox.com/v1/users/{userId}";
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.Add("User-Agent", "BaBaBooeyStrap/1.0");
+        request.Headers.Add("User-Agent", BrowserUserAgent);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
@@ -590,7 +592,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
     private static HttpRequestMessage CreateAnonymousGetRequest(string url)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.Add("User-Agent", "BaBaBooeyStrap/1.0");
+        request.Headers.Add("User-Agent", BrowserUserAgent);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         return request;
     }
@@ -813,7 +815,7 @@ public sealed class RobloxAuthService : IRobloxAuthService
         request.Headers.Add("Cookie", $".ROBLOSECURITY={normalizedCookie}");
         request.Headers.Add("Referer", "https://www.roblox.com/");
         request.Headers.Add("Origin", "https://www.roblox.com");
-        request.Headers.Add("User-Agent", "BaBaBooeyStrap/1.0");
+        request.Headers.Add("User-Agent", BrowserUserAgent);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         if (!string.IsNullOrEmpty(jsonPayload))

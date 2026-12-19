@@ -249,6 +249,52 @@ public sealed class Milestone5AppTests : IDisposable
         LauncherApp.SelectPrimaryLaunchAccount([empty]).Should().BeNull();
     }
 
+    [Theory]
+    [InlineData("roblox://experiences/start?placeId=9872472334", LaunchTargetKind.Standard, 9872472334L, null)]
+    [InlineData("roblox://placeId=12345/", LaunchTargetKind.Standard, 12345L, null)]
+    [InlineData("roblox://navigation/share_links?code=9a4187fc07b6354ba990a1f27109330f&type=Server", LaunchTargetKind.ShareLink, null, "9a4187fc07b6354ba990a1f27109330f")]
+    [InlineData("roblox://navigation/share_links/?code=abc123&type=Server", LaunchTargetKind.ShareLink, null, "abc123")]
+    [InlineData("https://ro.blox.com/Ebh5?af_dp=roblox%3A%2F%2Fexperiences%2Fstart%3FplaceId%3D9872472334", LaunchTargetKind.Standard, 9872472334L, null)]
+    [InlineData("https://ro.blox.com/Ebh5?af_web_dp=https%3A%2F%2Fwww.roblox.com%2Fshare%3Fcode%3Dxyz999%26type%3DServer", LaunchTargetKind.ShareLink, null, "xyz999")]
+    public void ParseTargetInput_AcceptsProtocolTrailingSlashesAndRoBloxUnwrapping(
+        string input, LaunchTargetKind expectedKind, long? expectedPlaceId, string? expectedShareCode)
+    {
+        var parsed = LaunchTargetParser.ParseTargetInput(input, followUserMode: false);
+        parsed.Kind.Should().Be(expectedKind);
+        parsed.PlaceId.Should().Be(expectedPlaceId);
+        parsed.ShareCode.Should().Be(expectedShareCode);
+    }
+
+    [Theory]
+    [InlineData("roblox://experiences/start?placeId=42 --app")]
+    [InlineData("roblox://invalid")]
+    [InlineData("https://evil.example.com/games/42")]
+    [InlineData("https://ro.blox.com/Ebh5?af_web_dp=https%3A%2F%2Fevil.example.com%2Fgames%2F42")]
+    public void ParseTargetInput_RejectsInvalidProtocolOrUntrustedRoBloxTarget(string input)
+    {
+        Action act = () => LaunchTargetParser.ParseTargetInput(input, followUserMode: false);
+        act.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public void ShouldFallbackToNativeDirectLaunch_OnlyTriggersForAuthRejections()
+    {
+        var target = new LaunchTarget(LaunchTargetKind.Standard, 42);
+        LauncherApp.ShouldFallbackToNativeDirectLaunch(
+            new LaunchResult(false, string.Empty, target, DateTimeOffset.UtcNow, null, "Unauthorized", System.Net.HttpStatusCode.Unauthorized))
+            .Should().BeTrue();
+        LauncherApp.ShouldFallbackToNativeDirectLaunch(
+            new LaunchResult(false, string.Empty, target, DateTimeOffset.UtcNow, null, "Forbidden", System.Net.HttpStatusCode.Forbidden))
+            .Should().BeTrue();
+        LauncherApp.ShouldFallbackToNativeDirectLaunch(
+            new LaunchResult(true, string.Empty, target, DateTimeOffset.UtcNow, 123, null, null))
+            .Should().BeFalse();
+        LauncherApp.ShouldFallbackToNativeDirectLaunch(
+            new LaunchResult(false, string.Empty, target, DateTimeOffset.UtcNow, null, "Server error", System.Net.HttpStatusCode.InternalServerError))
+            .Should().BeFalse();
+        LauncherApp.ShouldFallbackToNativeDirectLaunch(null).Should().BeFalse();
+    }
+
     [Fact]
     public async Task AccountLaunch_PreservesPrivateAccessCodeAndLaunchData()
     {

@@ -250,4 +250,31 @@ public class RobloxAuthServiceTests
         onlineWebsite.IsInGame.Should().BeFalse();
         onlineWebsite.UserPresenceType.Should().Be(1);
     }
+
+    [Fact]
+    public async Task GenerateAuthTicketAsync_Unauthorized_CapturesResponseBodyAndUsesBrowserUserAgent()
+    {
+        var mockHandler = new MockHttpMessageHandler();
+        string? capturedUserAgent = null;
+
+        mockHandler.WhenPost("auth.roblox.com/v1/authentication-ticket")
+            .RespondWith((req, _) =>
+            {
+                capturedUserAgent = req.Headers.UserAgent.ToString();
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent("{\"errors\":[{\"code\":0,\"message\":\"Authorization has been denied\"}]}", Encoding.UTF8, "application/json")
+                });
+            });
+
+        using var service = new RobloxAuthService(mockHandler.ToHttpClient());
+        var act = async () => await service.GenerateAuthTicketAsync("expired_cookie");
+
+        var ex = await act.Should().ThrowAsync<RobloxApiException>();
+        ex.Which.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        ex.Which.ResponseBody.Should().Contain("Authorization has been denied");
+        capturedUserAgent.Should().NotBeNullOrWhiteSpace();
+        capturedUserAgent.Should().Contain("Mozilla/5.0");
+        capturedUserAgent.Should().NotContain("BaBaBooeyStrap");
+    }
 }

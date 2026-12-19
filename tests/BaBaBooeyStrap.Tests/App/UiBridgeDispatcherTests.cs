@@ -727,4 +727,111 @@ public sealed class UiBridgeDispatcherTests : IDisposable
 
         backgroundError.Should().BeNull();
     }
+
+    [Fact]
+    public void TryBuildRobloxProtocolJoinUri_EmitsNativeShareLinkAndPreservesLaunchData()
+    {
+        var shareTarget = new LaunchTarget(LaunchTargetKind.ShareLink, null, ShareCode: "9a4187fc07b6354ba990a1f27109330f");
+        BaBaBooeyStrap.App.ViewModels.Accounts.AccountLaunchViewModel.TryBuildRobloxProtocolJoinUri(
+            shareTarget, out string shareUri, out string? shareErr).Should().BeTrue();
+        shareErr.Should().BeNull();
+        shareUri.Should().Be("roblox://navigation/share_links?code=9a4187fc07b6354ba990a1f27109330f&type=Server");
+
+        var stdTarget = new LaunchTarget(LaunchTargetKind.Standard, 9872472334L, JobId: "job-1", LaunchData: "a&b");
+        BaBaBooeyStrap.App.ViewModels.Accounts.AccountLaunchViewModel.TryBuildRobloxProtocolJoinUri(
+            stdTarget, out string stdUri, out string? stdErr).Should().BeTrue();
+        stdErr.Should().BeNull();
+        stdUri.Should().Be("roblox://experiences/start?placeId=9872472334&gameInstanceId=job-1&launchData=a%26b");
+
+        var vipTarget = new LaunchTarget(LaunchTargetKind.PrivateServer, 42L, LinkCode: "vip", LaunchData: "x=1");
+        BaBaBooeyStrap.App.ViewModels.Accounts.AccountLaunchViewModel.TryBuildRobloxProtocolJoinUri(
+            vipTarget, out string vipUri, out string? vipErr).Should().BeTrue();
+        vipErr.Should().BeNull();
+        vipUri.Should().Be("roblox://experiences/start?placeId=42&linkCode=vip&launchData=x%3D1");
+    }
+
+    [Fact]
+    public async Task LaunchRpc_AuthRejection_FallsBackForPrimaryAndSoleAccount_ButNotBatchOrAlt()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var settingsStore = new SettingsStore(sandbox.SettingsFile);
+        settingsStore.Load();
+        var stateMgr = new JsonManager<State>(sandbox.StateFile);
+        var launcher = new UnauthorizedAccountLauncher();
+        var timers = new SessionTimerService(notesDirectory: Path.Combine(sandbox.Base, "PlaceNotes"));
+        var vm = new MainWindowViewModel(
+            settingsStore.Prop,
+            launcher: launcher,
+            paths: sandbox,
+            stateManager: stateMgr,
+            settingsManager: settingsStore,
+            sessionTimerService: timers,
+            loadSynchronously: false);
+        using var _1 = vm;
+        using var bridge = new UiBridgeDispatcher(vm, settingsStore, stateMgr, sandbox);
+
+        string? capturedUri = null;
+        vm.AccountManagement.Launch.ProtocolUriLauncher = (uri, target) =>
+        {
+            capturedUri = uri;
+            return new LaunchResult(true, uri, target, DateTimeOffset.UtcNow, 9999, null);
+        };
+
+        var primaryAcc = new RobloxAccount { Id = Guid.NewGuid(), Username = "MainUser", UserId = 1, Cookie = "expired-main", IsPrimary = true };
+        vm.AccountManagement.AddOrUpdateAccount(primaryAcc);
+        vm.AccountManagement.LaunchTargetInput = "https://www.roblox.com/share?code=9a4187fc07b6354ba990a1f27109330f&type=Server";
+
+        // 1. launch.target falls back to native roblox:// share_links URI and marks cookie invalid
+        var targetRes = await InvokeAsync(bridge, "launch.target", new
+        {
+            targetInput = "https://www.roblox.com/share?code=9a4187fc07b6354ba990a1f27109330f&type=Server",
+            jobId = "",
+            followUserMode = false
+        });
+        targetRes.GetProperty("launched").GetBoolean().Should().BeTrue();
+        targetRes.GetProperty("fallbackUsed").GetBoolean().Should().BeTrue();
+        targetRes.GetProperty("warning").GetString().Should().NotBeNullOrWhiteSpace();
+        capturedUri.Should().Be("roblox://navigation/share_links?code=9a4187fc07b6354ba990a1f27109330f&type=Server");
+        vm.AccountManagement.AccountItems.Single(i => i.Id == primaryAcc.Id).CookieHealth.Should().Be(AccountCookieHealth.Invalid);
+
+        // 2. launch.roblox also falls back cleanly
+        capturedUri = null;
+        var robloxRes = await InvokeAsync(bridge, "launch.roblox");
+        robloxRes.GetProperty("launched").GetBoolean().Should().BeTrue();
+        robloxRes.GetProperty("fallbackUsed").GetBoolean().Should().BeTrue();
+        capturedUri.Should().Be("roblox://navigation/share_links?code=9a4187fc07b6354ba990a1f27109330f&type=Server");
+
+        // 3. launch.account on primary account falls back cleanly
+        capturedUri = null;
+        var primaryAccRes = await InvokeAsync(bridge, "launch.account", new { accountId = primaryAcc.Id });
+        primaryAccRes.GetProperty("launched").GetInt32().Should().Be(1);
+        primaryAccRes.GetProperty("fallbackUsed").GetBoolean().Should().BeTrue();
+        capturedUri.Should().Be("roblox://navigation/share_links?code=9a4187fc07b6354ba990a1f27109330f&type=Server");
+
+        // 4. Add second (alt) account -> explicit alt launch and batch launch must NOT fall back
+        var altAcc = new RobloxAccount { Id = Guid.NewGuid(), Username = "AltUser", UserId = 2, Cookie = "expired-alt", IsPrimary = false };
+        vm.AccountManagement.AddOrUpdateAccount(altAcc);
+        capturedUri = null;
+
+        var altRes = await InvokeAsync(bridge, "launch.account", new { accountId = altAcc.Id });
+        altRes.GetProperty("launched").GetInt32().Should().Be(0);
+        altRes.GetProperty("fallbackUsed").GetBoolean().Should().BeFalse();
+        altRes.GetProperty("error").GetString().Should().Contain("AltUser");
+        capturedUri.Should().BeNull();
+
+        var batchRes = await InvokeAsync(bridge, "launch.selectedAccounts", new { accountIds = new[] { primaryAcc.Id, altAcc.Id } });
+        batchRes.GetProperty("launched").GetInt32().Should().Be(0);
+        batchRes.GetProperty("fallbackUsed").GetBoolean().Should().BeFalse();
+        batchRes.GetProperty("error").GetString().Should().NotBeNullOrWhiteSpace();
+        capturedUri.Should().BeNull();
+    }
+
+    private sealed class UnauthorizedAccountLauncher : BaBaBooeyStrap.Core.Launch.IRobloxLauncher
+    {
+        public Task<LaunchResult> LaunchPlayerAsync(LaunchSettings settings, CancellationToken ct = default)
+            => Task.FromResult(new LaunchResult(true, settings.RobloxLaunchArgs, new LaunchTarget(LaunchTargetKind.Standard, null), DateTimeOffset.UtcNow, 4242, null));
+
+        public Task<LaunchResult> LaunchAccountAsync(RobloxAccount account, LaunchTarget target, CancellationToken ct = default)
+            => Task.FromResult(new LaunchResult(false, string.Empty, target, DateTimeOffset.UtcNow, null, "Failed to generate auth ticket: Unauthorized", System.Net.HttpStatusCode.Unauthorized));
+    }
 }
