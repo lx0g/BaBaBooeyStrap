@@ -271,36 +271,52 @@ public partial class MainWindow : Window
                 if (args.IsSuccess && IsWebUiSource(core.Source)) OnWebUiReady();
             };
 
-            core.WebMessageReceived += async (_, args) =>
+            core.WebMessageReceived += (_, args) =>
             {
                 if (!IsWebUiSource(args.Source)) return;
+
+                string raw;
                 try
                 {
-                    string raw = args.TryGetWebMessageAsString();
-                    string response = await Bridge.HandleMessageAsync(raw, _initCts.Token).ConfigureAwait(true);
-                    if (Dispatcher.CheckAccess())
-                    {
-                        if (_webViewReady || UiWebView.CoreWebView2 != null)
-                        {
-                            UiWebView.CoreWebView2?.PostWebMessageAsJson(response);
-                        }
-                    }
-                    else if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
-                    {
-                        _ = Dispatcher.BeginInvoke(() =>
-                        {
-                            try
-                            {
-                                UiWebView.CoreWebView2?.PostWebMessageAsJson(response);
-                            }
-                            catch { }
-                        });
-                    }
+                    raw = args.TryGetWebMessageAsString();
                 }
                 catch (Exception ex)
                 {
                     Logger.ExceptionStatic("MainWindow.WebMessageReceived", ex);
+                    return;
                 }
+
+                if (!_webViewReady || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                {
+                    return;
+                }
+
+                // Defer RPC handling outside WebMessageReceived so modal dialogs (e.g. AddAccountDialog
+                // hosting a nested WebView2) do not run inside CoreWebView2's COM callback frame.
+                _ = Dispatcher.BeginInvoke(new Action(async () =>
+                {
+                    if (!_webViewReady || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        string response = await Bridge.HandleMessageAsync(raw, _initCts.Token).ConfigureAwait(true);
+                        if (_webViewReady && UiWebView.CoreWebView2 != null)
+                        {
+                            UiWebView.CoreWebView2.PostWebMessageAsJson(response);
+                        }
+                    }
+                    catch (ObjectDisposedException) when (!_webViewReady)
+                    {
+                        // Window closed while dispatching message
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.ExceptionStatic("MainWindow.WebMessageReceived", ex);
+                    }
+                }));
             };
 
             _webViewReady = true;

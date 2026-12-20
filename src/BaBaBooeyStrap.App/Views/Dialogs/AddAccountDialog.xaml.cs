@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -252,6 +253,14 @@ public partial class AddAccountDialog : Window
                 ShowWebViewFallback(LocalizationService.Instance.GetString("Str_AddAccount_WebViewMissingDesc"));
             }
             if (_dialogClosed && !string.IsNullOrWhiteSpace(profileFolder))
+            {
+                ScheduleFolderCleanup(profileFolder);
+            }
+        }
+        catch (COMException ex) when (_dialogClosed && ex.HResult == unchecked((int)0x80004004))
+        {
+            Logger.DebugStatic("AddAccountDialog.EnsureWebViewInitializedAsync", "WebView2 initialization aborted because dialog closed.");
+            if (!string.IsNullOrWhiteSpace(profileFolder))
             {
                 ScheduleFolderCleanup(profileFolder);
             }
