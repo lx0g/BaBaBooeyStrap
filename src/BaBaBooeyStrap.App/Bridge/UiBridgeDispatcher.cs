@@ -615,6 +615,14 @@ public sealed class UiBridgeDispatcher : IDisposable
                 }
                 return BuildStateSnapshot();
 
+            case "accounts.move":
+                if (TryGetGuid(parameters, "accountId", out var moveAccountId))
+                {
+                    int delta = GetInt(parameters, "delta") ?? 0;
+                    _vm.AccountManagement.MoveAccount(moveAccountId, delta);
+                }
+                return BuildStateSnapshot();
+
             case "accounts.getSettings":
             {
                 if (!TryGetGuid(parameters, "accountId", out var settingsAccId))

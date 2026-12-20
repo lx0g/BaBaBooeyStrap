@@ -317,6 +317,7 @@ public sealed class AccountsViewModel : ViewModelBase, IDisposable
         AccountList.VerifyAccountsAsync(targets, verifierOverride, ct);
 
     public bool MoveSelectedAccount(int delta) => AccountList.MoveSelectedAccount(delta);
+    public bool MoveAccount(Guid accountId, int delta) => AccountList.MoveAccount(accountId, delta);
     public void CommitAccountNotesEdit(AccountItem item) => AccountList.CommitAccountNotesEdit(item);
 
     public bool TogglePrimaryAccount(AccountItem? item, bool clearOverrides = false) =>

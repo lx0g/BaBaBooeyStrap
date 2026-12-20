@@ -551,26 +551,37 @@ public sealed class AccountListViewModel : ViewModelBase, IDisposable
         return (validCount, invalidCount);
     }
 
-    public bool MoveSelectedAccount(int delta)
-    {
-        if (_isLaunching() || SelectedAccountItem is not AccountItem selected) return false;
+    public bool MoveSelectedAccount(int delta) =>
+        SelectedAccountItem is AccountItem selected && MoveAccount(selected.Id, delta);
 
-        int index = AccountItems.IndexOf(selected);
+    public bool MoveAccount(Guid accountId, int delta)
+    {
+        if (_isLaunching() || delta == 0) return false;
+
+        var item = AccountItems.FirstOrDefault(a => a.Id == accountId);
+        if (item is null) return false;
+
+        int index = AccountItems.IndexOf(item);
         int targetIndex = index + delta;
         if (index < 0 || targetIndex < 0 || targetIndex >= AccountItems.Count) return false;
 
+        var previousSelected = SelectedAccountItem;
         AccountItems.Move(index, targetIndex);
-        int accIndex = Accounts.IndexOf(selected.Account);
-        if (accIndex >= 0 && accIndex != targetIndex && targetIndex < Accounts.Count)
+        int accIndex = Accounts.IndexOf(item.Account);
+        if (accIndex >= 0)
         {
-            Accounts.Move(accIndex, targetIndex);
-        }
-        else if (accIndex >= 0)
-        {
-            Accounts.Move(accIndex, Math.Clamp(targetIndex, 0, Accounts.Count - 1));
+            int clampedTarget = Math.Clamp(targetIndex, 0, Accounts.Count - 1);
+            if (accIndex != clampedTarget)
+            {
+                Accounts.Move(accIndex, clampedTarget);
+            }
         }
 
-        SelectedAccountItem = selected;
+        if (previousSelected is not null)
+        {
+            SelectedAccountItem = previousSelected;
+        }
+
         FilteredAccountItems.Refresh();
         _accountStore?.SaveAll(AccountItems.Select(a => a.Account));
         return true;

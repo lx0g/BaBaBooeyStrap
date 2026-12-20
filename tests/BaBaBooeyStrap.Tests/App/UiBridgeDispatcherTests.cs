@@ -27,7 +27,7 @@ public sealed class UiBridgeDispatcherTests : IDisposable
 
     private static (MainWindowViewModel Vm, SettingsStore SettingsStore, JsonManager<State> StateMgr, UiBridgeDispatcher Bridge)
         CreateBridgeHarness(TestSandboxPaths sandbox, Func<bool>? needsOnboarding = null, Action? onUiReady = null, Action<string, string, int?, long?, string?>? onCompleteOnboarding = null,
-            IRobloxAuthService? authService = null, IRoValraService? roValraService = null)
+            IRobloxAuthService? authService = null, IRoValraService? roValraService = null, IDpapiAccountStore? accountStore = null)
     {
         var settingsStore = new SettingsStore(sandbox.SettingsFile);
         settingsStore.Load();
@@ -35,6 +35,7 @@ public sealed class UiBridgeDispatcherTests : IDisposable
         var timers = new SessionTimerService(notesDirectory: Path.Combine(sandbox.Base, "PlaceNotes"));
         var vm = new MainWindowViewModel(
             settingsStore.Prop,
+            accountStore: accountStore,
             paths: sandbox,
             stateManager: stateMgr,
             settingsManager: settingsStore,
@@ -824,6 +825,50 @@ public sealed class UiBridgeDispatcherTests : IDisposable
         batchRes.GetProperty("fallbackUsed").GetBoolean().Should().BeFalse();
         batchRes.GetProperty("error").GetString().Should().NotBeNullOrWhiteSpace();
         capturedUri.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Accounts_MoveReordersPersistsAndPreservesSelection()
+    {
+        using var sandbox = new TestSandboxPaths();
+        var accountStore = new DpapiAccountStore(sandbox.AccountsFile);
+        var (vm, _, _, bridge) = CreateBridgeHarness(sandbox, accountStore: accountStore);
+        using var viewModel = vm;
+        using var dispatcher = bridge;
+
+        var first = new RobloxAccount { Id = Guid.NewGuid(), Username = "First", UserId = 101, IsPrimary = true };
+        var second = new RobloxAccount { Id = Guid.NewGuid(), Username = "Second", UserId = 102 };
+        var third = new RobloxAccount { Id = Guid.NewGuid(), Username = "Third", UserId = 103 };
+        vm.AccountManagement.AddOrUpdateAccount(first);
+        vm.AccountManagement.AddOrUpdateAccount(second);
+        vm.AccountManagement.AddOrUpdateAccount(third);
+        vm.AccountManagement.SelectedAccountItem = vm.AccountManagement.AccountItems[0];
+
+        var movedUp = await InvokeAsync(bridge, "accounts.move", new { accountId = third.Id, delta = -1 });
+        movedUp.GetProperty("accounts").GetProperty("items")
+            .EnumerateArray()
+            .Select(item => item.GetProperty("username").GetString())
+            .Should().Equal("First", "Third", "Second");
+        vm.AccountManagement.SelectedAccountItem?.Id.Should().Be(first.Id);
+
+        var diskOrder = new DpapiAccountStore(sandbox.AccountsFile).LoadAll();
+        diskOrder.Select(a => a.Username).Should().Equal("First", "Third", "Second");
+
+        // Boundary move is a no-op
+        var unchanged = await InvokeAsync(bridge, "accounts.move", new { accountId = first.Id, delta = -1 });
+        unchanged.GetProperty("accounts").GetProperty("items")
+            .EnumerateArray()
+            .Select(item => item.GetProperty("username").GetString())
+            .Should().Equal("First", "Third", "Second");
+
+        var movedDown = await InvokeAsync(bridge, "accounts.move", new { accountId = first.Id, delta = 1 });
+        movedDown.GetProperty("accounts").GetProperty("items")
+            .EnumerateArray()
+            .Select(item => item.GetProperty("username").GetString())
+            .Should().Equal("Third", "First", "Second");
+        new DpapiAccountStore(sandbox.AccountsFile).LoadAll()
+            .Select(a => a.Username)
+            .Should().Equal("Third", "First", "Second");
     }
 
     private sealed class UnauthorizedAccountLauncher : BaBaBooeyStrap.Core.Launch.IRobloxLauncher

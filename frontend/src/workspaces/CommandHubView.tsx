@@ -7,6 +7,7 @@ import {
   Crown,
   Focus,
   Gamepad2,
+  GripVertical,
   Layers,
   LayoutGrid,
   Loader2,
@@ -28,6 +29,7 @@ import { getSpringConfig } from '../skins/tokens';
 import { SpotlightCard } from '../components/SpotlightCard';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { TargetThumbnail } from '../components/TargetThumbnail';
+import { usePointerReorder } from '../hooks/usePointerReorder';
 
 interface CommandHubViewProps {
   state: AppStateSnapshotDto;
@@ -109,6 +111,7 @@ export function CommandHubView({
   const [targetInput, setTargetInput] = useState('');
   const [targetJobId, setTargetJobId] = useState('');
   const [isManagingTargets, setIsManagingTargets] = useState(false);
+  const [isRosterExpanded, setIsRosterExpanded] = useState(false);
   const [launchingTargetId, setLaunchingTargetId] = useState<string | null>(null);
   const [launchingAccountId, setLaunchingAccountId] = useState<string | null>(null);
   const launchBusy = state.accounts.isLaunching || launchingTargetId !== null || launchingAccountId !== null;
@@ -120,6 +123,21 @@ export function CommandHubView({
     if (!state.accounts.savedTargets.length) setIsManagingTargets(false);
   }, [targetsKey, state.accounts.savedTargets.length]);
 
+  useEffect(() => {
+    if (state.accounts.items.length <= 4) setIsRosterExpanded(false);
+  }, [state.accounts.items.length]);
+
+  const canReorderAccounts = state.accounts.items.length > 1;
+  const hasMoreRosterAccounts = state.accounts.items.length > 4;
+  const rosterAccounts = isRosterExpanded ? state.accounts.items : state.accounts.items.slice(0, 4);
+  const rosterReorder = usePointerReorder({
+    items: rosterAccounts,
+    skin,
+    reduced,
+    disabled: launchBusy || !canReorderAccounts,
+    axis: 'y',
+    onCommitMove: (accountId, delta) => onInvoke('accounts.move', { accountId, delta }),
+  });
   const primaryAcc = state.accounts.items.find((a) => a.isPrimary) ?? state.accounts.items[0];
   const running = state.multiInstance.runningInstances;
   const hasTarget = Boolean(state.accounts.launchTargetInput?.trim());
@@ -216,7 +234,11 @@ export function CommandHubView({
 
             <div className="flex items-center gap-4">
               <div className="relative shrink-0">
-                <div className="grid h-20 w-20 place-items-center overflow-hidden rounded-[var(--ui-radius-control)] border border-[var(--ui-border-strong)] bg-[var(--ui-accent-soft)] text-3xl font-bold text-[var(--ui-accent)] sm:h-24 sm:w-24">
+                <div
+                  className={`grid h-20 w-20 place-items-center overflow-hidden border border-[var(--ui-border-strong)] bg-[var(--ui-accent-soft)] text-3xl font-bold text-[var(--ui-accent)] sm:h-24 sm:w-24 ${
+                    isPlaying ? 'rounded-[var(--ui-radius-control)]' : 'rounded-full'
+                  }`}
+                >
                   {isPlaying ? (
                     <HeroImage url={localCover || resolvedInfo?.thumbnailUrl}>
                       <Gamepad2 className="h-10 w-10" />
@@ -601,85 +623,124 @@ export function CommandHubView({
 
         {/* Quick Account Switcher + Shortcuts */}
         <SpotlightCard skin={skin} intensity={intensity} delay={0.12} className="p-5 lg:col-span-5">
-          <div className="mb-3.5 flex items-center justify-between gap-2">
-            <div>
+          <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
               <h3 className="font-display text-base font-bold text-[var(--ui-text)]">
                 {isZh ? '帳號快切列' : 'Account Roster'}
               </h3>
               <p className="text-xs text-[var(--ui-text-muted)]">
-                {isZh ? '快速一鍵啟動或前往管理多帳號' : 'Instant per-account launch'}
+                {canReorderAccounts
+                  ? isZh
+                    ? '拖曳左側把手調整順序，點擊按鈕啟動'
+                    : 'Drag handles to reorder, click Play to launch'
+                  : isZh
+                  ? '快速一鍵啟動或前往管理多帳號'
+                  : 'Instant per-account launch'}
               </p>
             </div>
-            <button type="button" onClick={() => onNavigate('Accounts')} className="ui-btn !px-3 !py-1.5 !text-xs">
-              {isZh ? '管理' : 'Manage'}
-            </button>
-          </div>
-
-          <div className="space-y-2">
-            {state.accounts.items.slice(0, 4).map((acc) => (
-              <div
-                key={acc.id}
-                className="flex items-center justify-between gap-3 border px-3 py-2.5"
-                style={{
-                  borderRadius: 'var(--ui-radius-control)',
-                  background: 'var(--ui-surface-elevated)',
-                  borderColor: acc.isPrimary ? 'var(--ui-border-strong)' : 'var(--ui-border)',
-                }}
-              >
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <div
-                    className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden font-bold text-xs"
-                    style={{
-                      borderRadius: 'var(--ui-radius-pill)',
-                      background: 'var(--ui-accent-soft)',
-                      color: 'var(--ui-accent)',
-                    }}
-                  >
-                    {acc.avatarUrl ? (
-                      <img src={acc.avatarUrl} alt={acc.username} className="h-full w-full object-cover" />
-                    ) : (
-                      acc.avatarInitial
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-[var(--ui-text)]">
-                      {acc.username}
-                      {acc.isPrimary && <Crown className="h-3 w-3 text-[var(--ui-warning)]" />}
-                    </div>
-                    <div className="truncate text-[11px] text-[var(--ui-text-muted)]">
-                      {acc.notes || acc.settingsSummary}
-                    </div>
-                  </div>
-                </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {hasMoreRosterAccounts && (
                 <button
                   type="button"
-                  disabled={launchBusy}
-                  onClick={async () => {
-                    if (launchBusy) return;
-                    if (hasTarget) {
-                      const targetLabel = accounts.resolvedGameName || accounts.targetName || accounts.launchTargetInput.trim();
-                      onNotify?.(
-                        isZh ? `正在以 ${acc.username} 加入「${targetLabel}」…` : `Joining ${targetLabel} as ${acc.username}…`,
-                        'success',
-                      );
-                    }
-                    try {
-                      setLaunchingAccountId(acc.id);
-                      onIgniteLaunch();
-                      await onInvoke('launch.account', { accountId: acc.id });
-                    } finally {
-                      setLaunchingAccountId(null);
-                    }
-                  }}
-                  className="ui-btn !px-2.5 !py-1.5 !text-xs"
+                  onClick={() => setIsRosterExpanded((prev) => !prev)}
+                  className={`ui-btn !px-3 !py-1.5 !text-xs ${isRosterExpanded ? 'ui-btn-primary' : ''}`}
                 >
-                  {launchingAccountId === acc.id
-                    ? <Loader2 className={`h-3 w-3 ${reduced ? '' : 'animate-spin'}`} />
-                    : <Play className="h-3 w-3" />}
-                  {isZh ? '啟動' : 'Play'}
+                  {isRosterExpanded ? (isZh ? '收合' : 'Collapse') : (isZh ? `全部 (${state.accounts.items.length})` : `All (${state.accounts.items.length})`)}
                 </button>
-              </div>
-            ))}
+              )}
+              <button type="button" onClick={() => onNavigate('Accounts')} className="ui-btn !px-3 !py-1.5 !text-xs">
+                {isZh ? '管理' : 'Manage'}
+              </button>
+            </div>
+          </div>
+
+          <div
+            ref={rosterReorder.containerRef}
+            className={`relative space-y-2 ${isRosterExpanded ? 'max-h-[340px] overflow-y-auto px-0.5 py-0.5 pr-1' : ''}`}
+          >
+            {rosterReorder.orderedItems.map((acc, idx) => {
+              const itemProps = rosterReorder.getItemProps(acc.id, {
+                borderRadius: 'var(--ui-radius-control)',
+                background: 'var(--ui-surface-elevated)',
+                borderColor: acc.isPrimary ? 'var(--ui-border-strong)' : 'var(--ui-border)',
+              });
+              return (
+                <motion.div
+                  key={acc.id}
+                  {...itemProps}
+                  className="flex items-center justify-between gap-2.5 border px-2.5 py-2.5 transition-[border-color,box-shadow] duration-150"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    {canReorderAccounts && (
+                      <button
+                        type="button"
+                        disabled={launchBusy}
+                        title={isZh ? '拖曳調整順序（方向鍵亦可微調）' : 'Drag to reorder (or use arrow keys)'}
+                        aria-label={isZh ? `拖曳排序 ${acc.username}` : `Drag to reorder ${acc.username}`}
+                        className={`flex h-7 w-5 shrink-0 touch-none items-center justify-center rounded text-[var(--ui-text-muted)] transition-colors ${
+                          launchBusy
+                            ? 'cursor-not-allowed opacity-35'
+                            : 'cursor-grab hover:bg-[var(--ui-surface-hover)] hover:text-[var(--ui-text)] active:cursor-grabbing'
+                        }`}
+                        {...rosterReorder.getHandleProps(acc.id, idx, rosterReorder.orderedItems.length)}
+                      >
+                        <GripVertical className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <div
+                      className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden font-bold text-xs"
+                      style={{
+                        borderRadius: 'var(--ui-radius-pill)',
+                        background: 'var(--ui-accent-soft)',
+                        color: 'var(--ui-accent)',
+                      }}
+                    >
+                      {acc.avatarUrl ? (
+                        <img src={acc.avatarUrl} alt={acc.username} className="h-full w-full object-cover" />
+                      ) : (
+                        acc.avatarInitial
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-[var(--ui-text)]">
+                        {acc.username}
+                        {acc.isPrimary && <Crown className="h-3 w-3 text-[var(--ui-warning)]" />}
+                      </div>
+                      <div className="truncate text-[11px] text-[var(--ui-text-muted)]">
+                        {acc.notes || acc.settingsSummary}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={launchBusy}
+                    onClick={async () => {
+                      if (launchBusy) return;
+                      if (hasTarget) {
+                        const targetLabel = accounts.resolvedGameName || accounts.targetName || accounts.launchTargetInput.trim();
+                        onNotify?.(
+                          isZh ? `正在以 ${acc.username} 加入「${targetLabel}」…` : `Joining ${targetLabel} as ${acc.username}…`,
+                          'success',
+                        );
+                      }
+                      try {
+                        setLaunchingAccountId(acc.id);
+                        onIgniteLaunch();
+                        await onInvoke('launch.account', { accountId: acc.id });
+                      } finally {
+                        setLaunchingAccountId(null);
+                      }
+                    }}
+                    className="ui-btn shrink-0 !px-2.5 !py-1.5 !text-xs"
+                  >
+                    {launchingAccountId === acc.id
+                      ? <Loader2 className={`h-3 w-3 ${reduced ? '' : 'animate-spin'}`} />
+                      : <Play className="h-3 w-3" />}
+                    {isZh ? '啟動' : 'Play'}
+                  </button>
+                </motion.div>
+              );
+            })}
             {state.accounts.items.length === 0 && (
               <button
                 type="button"

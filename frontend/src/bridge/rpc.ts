@@ -119,7 +119,7 @@ class UiBridgeClient {
     const isZh = navigator.language.toLowerCase().startsWith('zh');
     this.mockState = {
       needsOnboarding: false,
-      appVersion: '2.1.8',
+      appVersion: '2.1.9',
       runtimeInfo: '.NET 8.0 | win-x64 | WebView2 Showcase',
       paths: {
         base: 'C:\\Users\\Player\\AppData\\Local\\BaBaBooeyStrap',
@@ -178,7 +178,7 @@ class UiBridgeClient {
           cleanRobloxCrashDumps: false,
           cleanerStatusText: '142 MB ready to reclaim',
           isCleaning: false,
-          appUpdateStatusText: 'Up to date (2.1.8)',
+          appUpdateStatusText: 'Up to date (2.1.9)',
           isCheckingAppUpdate: false,
           liveLogs: [
             '[17:04:11] [INFO] Core.Bootstrapper: CDN mirror setup.rbxcdn.com selected (14ms)',
@@ -538,6 +538,19 @@ class UiBridgeClient {
         payload: await this.handleMock<FastFlagWorkspacePayload>('studio.fastflags.getAll'),
         state: structuredClone(s),
       } as unknown as T;
+    }
+
+    if (method === 'accounts.move') {
+      const accountId = String(params?.accountId ?? '');
+      const delta = Number(params?.delta ?? 0);
+      const items = s.accounts.items;
+      const index = items.findIndex((item) => item.id === accountId);
+      const targetIndex = index + delta;
+      if (delta !== 0 && index >= 0 && targetIndex >= 0 && targetIndex < items.length) {
+        const [moved] = items.splice(index, 1);
+        items.splice(targetIndex, 0, moved);
+      }
+      return structuredClone(s) as unknown as T;
     }
 
     if (method === 'targets.setActive') {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   Bookmark,
   CheckSquare,
@@ -6,6 +7,7 @@ import {
   Focus,
   Gamepad2,
   Globe,
+  GripVertical,
   KeyRound,
   LayoutGrid,
   Monitor,
@@ -31,6 +33,7 @@ import { SpotlightCard } from '../components/SpotlightCard';
 import { CollapsibleSection, SegmentedPills, SpringSwitch, TactileSlider } from '../components/Controls';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { TargetThumbnail } from '../components/TargetThumbnail';
+import { usePointerReorder } from '../hooks/usePointerReorder';
 
 interface AccountsViewProps {
   state: AppStateSnapshotDto;
@@ -53,6 +56,7 @@ export function AccountsView({
 }: AccountsViewProps) {
   const skin = state.appearance.uiStyle;
   const intensity = state.appearance.animationIntensity;
+  const reduced = intensity === 'Reduced';
   const [search, setSearch] = useState('');
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
@@ -182,6 +186,9 @@ export function AccountsView({
     setCookieDrawerOpen(true);
   };
 
+  const isFilteringAccounts = Boolean(search.trim());
+  const canReorderAccounts = state.accounts.items.length > 1;
+  const isReorderDisabled = state.accounts.isLaunching || isFilteringAccounts;
   const filteredAccounts = state.accounts.items.filter((a) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
@@ -190,6 +197,15 @@ export function AccountsView({
       a.displayName.toLowerCase().includes(q) ||
       a.notes.toLowerCase().includes(q)
     );
+  });
+
+  const accountReorder = usePointerReorder({
+    items: filteredAccounts,
+    skin,
+    reduced,
+    disabled: isReorderDisabled || !canReorderAccounts,
+    axis: 'both',
+    onCommitMove: (accountId, delta) => onInvoke('accounts.move', { accountId, delta }),
   });
 
   const checkedCount = state.accounts.items.filter((a) => a.isChecked).length;
@@ -601,22 +617,43 @@ export function AccountsView({
           </div>
         </div>
 
-        <div className="grid gap-3 md:grid-cols-2">
-          {filteredAccounts.map((acc) => {
+        <div ref={accountReorder.containerRef} className="relative grid gap-3 md:grid-cols-2">
+          {accountReorder.orderedItems.map((acc, idx) => {
             const isSelected = state.accounts.selectedAccountId === acc.id;
             const awaitingConfirmDelete = confirmDeleteId === acc.id;
+            const itemProps = accountReorder.getItemProps(acc.id, {
+              borderRadius: 'var(--ui-radius-control)',
+              background: 'var(--ui-surface-elevated)',
+              borderColor: acc.isPrimary || isSelected ? 'var(--ui-accent)' : 'var(--ui-border)',
+            });
             return (
-              <div
+              <motion.div
                 key={acc.id}
-                className="flex flex-col justify-between gap-3 border p-4 transition-colors"
-                style={{
-                  borderRadius: 'var(--ui-radius-control)',
-                  background: 'var(--ui-surface-elevated)',
-                  borderColor: acc.isPrimary || isSelected ? 'var(--ui-accent)' : 'var(--ui-border)',
-                }}
+                {...itemProps}
+                className="flex flex-col justify-between gap-3 border p-4 transition-[border-color,box-shadow] duration-150"
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    {canReorderAccounts && (
+                      <button
+                        type="button"
+                        disabled={isReorderDisabled}
+                        title={
+                          isFilteringAccounts
+                            ? isZh ? '清除搜尋後才能拖曳排序' : 'Clear filter to drag and reorder'
+                            : isZh ? '拖曳調整順序（方向鍵亦可微調）' : 'Drag to reorder (or use arrow keys)'
+                        }
+                        aria-label={isZh ? `拖曳排序 ${acc.username}` : `Drag to reorder ${acc.username}`}
+                        className={`-ml-1 flex h-7 w-5 shrink-0 touch-none items-center justify-center rounded text-[var(--ui-text-muted)] transition-colors ${
+                          isReorderDisabled
+                            ? 'cursor-not-allowed opacity-35'
+                            : 'cursor-grab hover:bg-[var(--ui-surface-hover)] hover:text-[var(--ui-text)] active:cursor-grabbing'
+                        }`}
+                        {...accountReorder.getHandleProps(acc.id, idx, accountReorder.orderedItems.length)}
+                      >
+                        <GripVertical className="h-4 w-4" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void onInvoke('accounts.toggleSelect', { accountId: acc.id, isChecked: !acc.isChecked })}
@@ -764,7 +801,7 @@ export function AccountsView({
                     </div>
                   )}
                 </div>
-              </div>
+              </motion.div>
             );
           })}
           {filteredAccounts.length === 0 && (
