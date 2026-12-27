@@ -17,7 +17,7 @@ public sealed class RoValraService : IRoValraService, IDisposable
     private const double EarthRadiusKm = 6371.0;
     private const int LockStripeCount = 64;
     private const int MaxBestRegionsToQuery = 6;
-    private const int MaxBrowserRegionsToQuery = 12;
+    private const int MaxBrowserRegionsToQuery = 20;
     private const int MaxConcurrentRegionQueries = 3;
     private const int MaxJsonResponseBytes = 512 * 1024;
     private const int MaxServerLocationCacheEntries = 1024;
@@ -25,34 +25,122 @@ public sealed class RoValraService : IRoValraService, IDisposable
     private static readonly TimeSpan PositiveCacheTtl = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan BrowserCountryCacheTtl = TimeSpan.FromSeconds(90);
-    private static readonly string[] BrowserHubCountries = ["US", "SG", "JP", "GB", "DE", "NL", "FR", "AU", "HK", "KR", "BR", "IN"];
+    private static readonly string[] BrowserHubCountries =
+    [
+        "US", "SG", "JP", "PH", "HK", "KR", "TW", "AU", "IN",
+        "GB", "DE", "NL", "FR", "PL", "IE", "SE", "FI", "CA", "BR", "MX"
+    ];
 
     private readonly record struct CacheEntry<T>(T Value, DateTime ExpiresUtc);
     private readonly record struct IpInfoLookup(bool Success, bool IsBogon, string City, string Region, string Country, double Latitude, double Longitude);
     private readonly record struct DataCenterEndpoint(string Country, double Latitude, double Longitude);
 
-    private static readonly Dictionary<string, string> CountryNameToIso = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, string> CountryNameToIso = BuildCountryNameToIsoMap();
+
+    private static Dictionary<string, string> BuildCountryNameToIsoMap()
     {
-        ["United States"] = "US",
-        ["United States of America"] = "US",
-        ["United Kingdom"] = "GB",
-        ["Germany"] = "DE",
-        ["Japan"] = "JP",
-        ["France"] = "FR",
-        ["Canada"] = "CA",
-        ["Australia"] = "AU",
-        ["Singapore"] = "SG",
-        ["Netherlands"] = "NL",
-        ["Brazil"] = "BR",
-        ["South Korea"] = "KR",
-        ["Hong Kong"] = "HK",
-        ["Taiwan"] = "TW",
-        ["Ireland"] = "IE",
-        ["Poland"] = "PL",
-        ["Sweden"] = "SE",
-        ["Finland"] = "FI",
-        ["India"] = "IN"
-    };
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var culture in CultureInfo.GetCultures(CultureTypes.SpecificCultures))
+        {
+            try
+            {
+                var region = new RegionInfo(culture.Name);
+                string iso = region.TwoLetterISORegionName;
+                if (iso.Length != 2 || !char.IsAsciiLetter(iso[0]) || !char.IsAsciiLetter(iso[1]))
+                {
+                    continue;
+                }
+
+                string normalizedIso = iso.ToUpperInvariant();
+                if (!string.IsNullOrWhiteSpace(region.EnglishName)) map.TryAdd(region.EnglishName.Trim(), normalizedIso);
+                if (!string.IsNullOrWhiteSpace(region.DisplayName)) map.TryAdd(region.DisplayName.Trim(), normalizedIso);
+                if (!string.IsNullOrWhiteSpace(region.NativeName)) map.TryAdd(region.NativeName.Trim(), normalizedIso);
+                if (!string.IsNullOrWhiteSpace(region.ThreeLetterISORegionName)) map.TryAdd(region.ThreeLetterISORegionName.Trim(), normalizedIso);
+            }
+            catch
+            {
+            }
+        }
+
+        // Explicit canonical names and common geolocation API aliases
+        (string Name, string Iso)[] aliases =
+        [
+            ("Philippines", "PH"),
+            ("Republic of the Philippines", "PH"),
+            ("United States", "US"),
+            ("United States of America", "US"),
+            ("USA", "US"),
+            ("United Kingdom", "GB"),
+            ("Great Britain", "GB"),
+            ("UK", "GB"),
+            ("Germany", "DE"),
+            ("Japan", "JP"),
+            ("France", "FR"),
+            ("Canada", "CA"),
+            ("Australia", "AU"),
+            ("Singapore", "SG"),
+            ("Netherlands", "NL"),
+            ("The Netherlands", "NL"),
+            ("Brazil", "BR"),
+            ("South Korea", "KR"),
+            ("Republic of Korea", "KR"),
+            ("Korea, Republic of", "KR"),
+            ("Korea", "KR"),
+            ("Hong Kong", "HK"),
+            ("Hong Kong SAR", "HK"),
+            ("Hong Kong SAR China", "HK"),
+            ("Taiwan", "TW"),
+            ("Taiwan, Province of China", "TW"),
+            ("Ireland", "IE"),
+            ("Poland", "PL"),
+            ("Sweden", "SE"),
+            ("Finland", "FI"),
+            ("India", "IN"),
+            ("Indonesia", "ID"),
+            ("Malaysia", "MY"),
+            ("Thailand", "TH"),
+            ("Vietnam", "VN"),
+            ("Viet Nam", "VN"),
+            ("New Zealand", "NZ"),
+            ("Czechia", "CZ"),
+            ("Czech Republic", "CZ"),
+            ("United Arab Emirates", "AE"),
+            ("UAE", "AE"),
+            ("Türkiye", "TR"),
+            ("Turkiye", "TR"),
+            ("Turkey", "TR"),
+            ("Russian Federation", "RU"),
+            ("Russia", "RU"),
+            ("Spain", "ES"),
+            ("Italy", "IT"),
+            ("Switzerland", "CH"),
+            ("Austria", "AT"),
+            ("Belgium", "BE"),
+            ("Norway", "NO"),
+            ("Denmark", "DK"),
+            ("Portugal", "PT"),
+            ("Romania", "RO"),
+            ("Hungary", "HU"),
+            ("Argentina", "AR"),
+            ("Chile", "CL"),
+            ("Colombia", "CO"),
+            ("Peru", "PE"),
+            ("Mexico", "MX"),
+            ("Saudi Arabia", "SA"),
+            ("Israel", "IL"),
+            ("South Africa", "ZA"),
+            ("China", "CN"),
+            ("Ukraine", "UA")
+        ];
+
+        foreach (var (name, iso) in aliases)
+        {
+            map[name] = iso;
+        }
+
+        return map;
+    }
 
     private static readonly HashSet<string> UsEastRegions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -234,33 +322,54 @@ public sealed class RoValraService : IRoValraService, IDisposable
         double lon = 0;
         bool hasAnyData = false;
 
-        // 1. Query IPInfo (https://ipinfo.io/{ip}/json)
-        var ipInfoResult = await QueryIpInfoAsync($"https://ipinfo.io/{Uri.EscapeDataString(ip)}/json", ct).ConfigureAwait(false);
-        if (ipInfoResult.IsBogon)
+        // 1. Prefer RoValra (https://apis.rovalra.com/v1/geolocation?ip={ip}) because Roblox's
+        //    128.116.x.x (AS22697) ranges are ARIN-registered in the US, causing generic GeoIP
+        //    providers like IPInfo to mislabel newer regional servers (e.g. Manila/PH) as US.
+        var roValraResult = await QueryRoValraGeolocationAsync(ip, ct).ConfigureAwait(false);
+        if (roValraResult.Success)
         {
-            return null;
-        }
-
-        if (ipInfoResult.Success)
-        {
-            city = ipInfoResult.City;
-            region = ipInfoResult.Region;
-            country = ipInfoResult.Country;
-            lat = ipInfoResult.Latitude;
-            lon = ipInfoResult.Longitude;
+            city = roValraResult.City;
+            region = roValraResult.Region;
+            country = roValraResult.CountryCode;
+            lat = roValraResult.Latitude;
+            lon = roValraResult.Longitude;
             hasAnyData = true;
         }
 
-        // 2. Fallback or enrich via RoValra (https://apis.rovalra.com/v1/geolocation?ip={ip})
-        if (!hasAnyData || string.IsNullOrWhiteSpace(city) || string.IsNullOrWhiteSpace(region))
+        // 2. Fall back to or enrich via IPInfo (https://ipinfo.io/{ip}/json), guarding against
+        //    cross-country pollution when RoValra already identified the server's country.
+        if (!hasAnyData || string.IsNullOrWhiteSpace(country) || string.IsNullOrWhiteSpace(city))
         {
-            var roValraResult = await QueryRoValraGeolocationAsync(ip, ct).ConfigureAwait(false);
-            if (roValraResult.Success)
+            var ipInfoResult = await QueryIpInfoAsync($"https://ipinfo.io/{Uri.EscapeDataString(ip)}/json", ct).ConfigureAwait(false);
+            if (!hasAnyData && ipInfoResult.IsBogon)
             {
-                if (string.IsNullOrWhiteSpace(city)) city = roValraResult.City;
-                if (string.IsNullOrWhiteSpace(region)) region = roValraResult.Region;
-                if (string.IsNullOrWhiteSpace(country)) country = roValraResult.CountryCode;
-                hasAnyData = true;
+                return null;
+            }
+
+            if (ipInfoResult.Success)
+            {
+                string ipInfoCountryIso = NormalizeCountryToIso(ipInfoResult.Country);
+                string normalizedIpInfoCountry = !string.IsNullOrEmpty(ipInfoCountryIso)
+                    ? ipInfoCountryIso
+                    : ipInfoResult.Country.Trim();
+
+                bool canMerge = !hasAnyData ||
+                                string.IsNullOrWhiteSpace(country) ||
+                                (!string.IsNullOrEmpty(ipInfoCountryIso) &&
+                                 string.Equals(ipInfoCountryIso, country, StringComparison.OrdinalIgnoreCase));
+
+                if (canMerge)
+                {
+                    if (string.IsNullOrWhiteSpace(city)) city = ipInfoResult.City;
+                    if (string.IsNullOrWhiteSpace(region)) region = ipInfoResult.Region;
+                    if (string.IsNullOrWhiteSpace(country)) country = normalizedIpInfoCountry;
+                    if (lat == 0 && lon == 0 && (ipInfoResult.Latitude != 0 || ipInfoResult.Longitude != 0))
+                    {
+                        lat = ipInfoResult.Latitude;
+                        lon = ipInfoResult.Longitude;
+                    }
+                    hasAnyData = true;
+                }
             }
         }
 
@@ -301,15 +410,19 @@ public sealed class RoValraService : IRoValraService, IDisposable
 
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return default;
+            }
 
             if (root.TryGetProperty("bogon", out var bogonProp) && bogonProp.ValueKind == JsonValueKind.True)
             {
                 return (false, true, string.Empty, string.Empty, string.Empty, 0, 0);
             }
 
-            string city = root.TryGetProperty("city", out var cityProp) ? cityProp.GetString() ?? string.Empty : string.Empty;
-            string region = root.TryGetProperty("region", out var regProp) ? regProp.GetString() ?? string.Empty : string.Empty;
-            string country = root.TryGetProperty("country", out var ctyProp) ? ctyProp.GetString() ?? string.Empty : string.Empty;
+            string city = ReadJsonString(root, "city");
+            string region = ReadJsonString(root, "region");
+            string country = ReadJsonString(root, "country");
 
             double lat = 0;
             double lon = 0;
@@ -335,7 +448,7 @@ public sealed class RoValraService : IRoValraService, IDisposable
         }
     }
 
-    private async Task<(bool Success, string City, string Region, string CountryCode)> QueryRoValraGeolocationAsync(
+    private async Task<(bool Success, string City, string Region, string CountryCode, double Latitude, double Longitude)> QueryRoValraGeolocationAsync(
         string ip,
         CancellationToken ct)
     {
@@ -349,22 +462,54 @@ public sealed class RoValraService : IRoValraService, IDisposable
             }
 
             using var doc = JsonDocument.Parse(json);
-
-            if (!doc.RootElement.TryGetProperty("location", out var loc) || loc.ValueKind != JsonValueKind.Object)
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
                 return default;
             }
 
-            string city = loc.TryGetProperty("city", out var cProp) ? cProp.GetString() ?? string.Empty : string.Empty;
-            string region = loc.TryGetProperty("region", out var rProp) ? rProp.GetString() ?? string.Empty : string.Empty;
-            string countryName = loc.TryGetProperty("country_name", out var cnProp) ? cnProp.GetString() ?? string.Empty : string.Empty;
-            string countryCode = NormalizeCountryToIso(countryName);
+            if (root.TryGetProperty("status", out var statusProp) &&
+                statusProp.ValueKind == JsonValueKind.String &&
+                !string.Equals(statusProp.GetString(), "success", StringComparison.OrdinalIgnoreCase))
+            {
+                return default;
+            }
+
+            if (!root.TryGetProperty("location", out var loc) || loc.ValueKind != JsonValueKind.Object)
+            {
+                return default;
+            }
+
+            string city = ReadJsonString(loc, "city");
+            string region = ReadJsonString(loc, "region");
+            string countryCode = NormalizeCountryToIso(ReadJsonString(loc, "country_code"));
+            if (string.IsNullOrEmpty(countryCode))
+            {
+                countryCode = NormalizeCountryToIso(ReadJsonString(loc, "country"));
+            }
+            if (string.IsNullOrEmpty(countryCode))
+            {
+                countryCode = NormalizeCountryToIso(ReadJsonString(loc, "country_name"));
+            }
+
+            double lat = 0;
+            double lon = 0;
+            bool hasLat = loc.TryGetProperty("latitude", out var latProp) && TryReadJsonDouble(latProp, out lat);
+            bool hasLon = loc.TryGetProperty("longitude", out var lonProp) && TryReadJsonDouble(lonProp, out lon);
+            if ((!hasLat || !hasLon) &&
+                loc.TryGetProperty("latLong", out var llProp) &&
+                llProp.ValueKind == JsonValueKind.Array &&
+                llProp.GetArrayLength() >= 2)
+            {
+                TryReadJsonDouble(llProp[0], out lat);
+                TryReadJsonDouble(llProp[1], out lon);
+            }
 
             bool hasFields = !string.IsNullOrWhiteSpace(city) ||
                              !string.IsNullOrWhiteSpace(region) ||
                              !string.IsNullOrWhiteSpace(countryCode);
 
-            return (hasFields, city, region, countryCode);
+            return (hasFields, city, region, countryCode, lat, lon);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -614,9 +759,17 @@ public sealed class RoValraService : IRoValraService, IDisposable
             candidates.Add((dc.Country, dist));
         }
 
+        string selfCountryIso = NormalizeCountryToIso(selfCountry);
         return candidates
-            .OrderByDescending(c => !string.IsNullOrWhiteSpace(selfCountry) &&
-                                    string.Equals(c.Country, selfCountry, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(c =>
+            {
+                if (string.IsNullOrWhiteSpace(selfCountry)) return false;
+                if (string.Equals(c.Country, selfCountry, StringComparison.OrdinalIgnoreCase)) return true;
+                string dcIso = NormalizeCountryToIso(c.Country);
+                return !string.IsNullOrEmpty(selfCountryIso) &&
+                       !string.IsNullOrEmpty(dcIso) &&
+                       string.Equals(dcIso, selfCountryIso, StringComparison.OrdinalIgnoreCase);
+            })
             .ThenBy(c => c.DistanceKm)
             .Select(c => c.Country)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -1160,8 +1313,19 @@ public sealed class RoValraService : IRoValraService, IDisposable
                         foreach (var dc in dcDoc.RootElement.EnumerateArray())
                         {
                             if (!dc.TryGetProperty("location", out var loc) || loc.ValueKind != JsonValueKind.Object) continue;
-                            string dcCountry = loc.TryGetProperty("country", out var cProp) ? cProp.GetString() ?? string.Empty : string.Empty;
-                            if (string.IsNullOrWhiteSpace(dcCountry)) continue;
+                            string rawCountry = ReadJsonString(loc, "country");
+                            if (string.IsNullOrWhiteSpace(rawCountry))
+                            {
+                                rawCountry = ReadJsonString(loc, "country_code");
+                            }
+                            if (string.IsNullOrWhiteSpace(rawCountry))
+                            {
+                                rawCountry = ReadJsonString(loc, "country_name");
+                            }
+                            if (string.IsNullOrWhiteSpace(rawCountry)) continue;
+
+                            string normalizedCountry = NormalizeCountryToIso(rawCountry);
+                            string dcCountry = !string.IsNullOrEmpty(normalizedCountry) ? normalizedCountry : rawCountry.Trim();
 
                             double dcLat = 0;
                             double dcLon = 0;
@@ -1169,6 +1333,17 @@ public sealed class RoValraService : IRoValraService, IDisposable
                             {
                                 TryReadJsonDouble(llProp[0], out dcLat);
                                 TryReadJsonDouble(llProp[1], out dcLon);
+                            }
+                            else
+                            {
+                                if (loc.TryGetProperty("latitude", out var latProp))
+                                {
+                                    TryReadJsonDouble(latProp, out dcLat);
+                                }
+                                if (loc.TryGetProperty("longitude", out var lonProp))
+                                {
+                                    TryReadJsonDouble(lonProp, out dcLon);
+                                }
                             }
 
                             list.Add(new DataCenterEndpoint(dcCountry, dcLat, dcLon));
@@ -1587,6 +1762,11 @@ public sealed class RoValraService : IRoValraService, IDisposable
         return true;
     }
 
+    private static string ReadJsonString(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString() ?? string.Empty
+            : string.Empty;
+
     private static bool TryReadJsonDouble(JsonElement element, out double value)
     {
         if (element.ValueKind == JsonValueKind.Number)
@@ -1609,6 +1789,11 @@ public sealed class RoValraService : IRoValraService, IDisposable
         }
 
         string iso = NormalizeCountryToIso(country);
+        if (string.IsNullOrEmpty(iso))
+        {
+            return "Unknown";
+        }
+
         string reg = region?.Trim() ?? string.Empty;
 
         if (string.Equals(iso, "US", StringComparison.OrdinalIgnoreCase))
@@ -1730,7 +1915,18 @@ public sealed class RoValraService : IRoValraService, IDisposable
     {
         if (string.IsNullOrWhiteSpace(country)) return string.Empty;
         string trimmed = country.Trim();
-        if (trimmed.Length == 2) return trimmed.ToUpperInvariant();
+        if (trimmed.Length == 2)
+        {
+            if (string.Equals(trimmed, "UK", StringComparison.OrdinalIgnoreCase))
+            {
+                return "GB";
+            }
+
+            return char.IsAsciiLetter(trimmed[0]) && char.IsAsciiLetter(trimmed[1])
+                ? trimmed.ToUpperInvariant()
+                : string.Empty;
+        }
+
         return CountryNameToIso.TryGetValue(trimmed, out string? iso) ? iso : string.Empty;
     }
 }

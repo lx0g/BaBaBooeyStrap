@@ -274,7 +274,7 @@ public sealed class NotifyIconWrapper : IDisposable
 
         string endpoint = FormatEndpoint(info);
         string message = info.Location is ServerLocationInfo loc
-            ? $"{loc.City}, {loc.Region}, {loc.Country} ({loc.RegionCode})\nIP: {endpoint}"
+            ? $"{FormatDetailedLocation(loc)}\nIP: {endpoint}"
             : LocalizationService.Instance.Format("Str_Tray_ServerJoinIpOnlyFormat", endpoint);
 
         return (title, message);
@@ -292,7 +292,7 @@ public sealed class NotifyIconWrapper : IDisposable
 
         string endpointText = $"IP: {FormatEndpoint(info)}";
         string locationText = info.Location is ServerLocationInfo loc
-            ? $"{loc.City}, {loc.Region}, {loc.Country} ({loc.RegionCode})"
+            ? FormatDetailedLocation(loc)
             : LocalizationService.Instance.Format("Str_Tray_ServerJoinIpOnlyFormat", FormatEndpoint(info));
         string? country = info.Location?.Country;
         string iso = FlagImageService.ResolveIsoCode(country);
@@ -542,13 +542,22 @@ public sealed class NotifyIconWrapper : IDisposable
         return text[..(maxLength - 3)] + "...";
     }
 
+    private static string FormatDetailedLocation(ServerLocationInfo loc)
+    {
+        bool hasRegion = !string.IsNullOrWhiteSpace(loc.Region) &&
+                         !string.Equals(loc.Region, "Unknown", StringComparison.OrdinalIgnoreCase);
+        return hasRegion
+            ? $"{loc.City}, {loc.Region}, {loc.Country} ({loc.RegionCode})"
+            : $"{loc.City}, {loc.Country} ({loc.RegionCode})";
+    }
+
     internal static string FormatServerLocationSummary(ActiveServerSessionInfo session, bool includeRegionDetail)
     {
         if (session.Location is ServerLocationInfo loc)
         {
             if (includeRegionDetail)
             {
-                return $"{loc.City}, {loc.Region}, {loc.Country} ({loc.RegionCode})";
+                return FormatDetailedLocation(loc);
             }
 
             string iso = FlagImageService.ResolveIsoCode(loc.Country);

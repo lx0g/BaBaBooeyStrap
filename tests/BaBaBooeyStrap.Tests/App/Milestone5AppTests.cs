@@ -676,6 +676,40 @@ public sealed class Milestone5AppTests : IDisposable
         (await receivedTcs.Task).Should().Equal("-player", "roblox-player:1+test");
     }
 
+    [Fact]
+    public void PhilippinesServerFormatting_OmitsUnknownRegion_AndNormalizesIsoCode()
+    {
+        var withRegion = new ActiveServerSessionInfo(
+            1010,
+            "ManilaPlayer",
+            "1818",
+            "job-ph-1",
+            "128.116.88.10",
+            53640,
+            new BaBaBooeyStrap.Integrations.Matchmaking.ServerLocationInfo(
+                "128.116.88.10", "Manila", "Metro Manila", "PH", "AP-Southeast", 14.5995, 120.9842, 25),
+            DateTime.UtcNow);
+
+        var (_, messageWithRegion) = NotifyIconWrapper.FormatServerJoinNotification(withRegion);
+        messageWithRegion.Should().Contain("Manila, Metro Manila, PH (AP-Southeast)");
+        NotifyIconWrapper.FormatServerLocationSummary(withRegion, includeRegionDetail: true)
+            .Should().Be("Manila, Metro Manila, PH (AP-Southeast)");
+
+        var withoutRegion = withRegion with
+        {
+            Location = withRegion.Location! with { Region = "Unknown" }
+        };
+
+        var (_, messageWithoutRegion) = NotifyIconWrapper.FormatServerJoinNotification(withoutRegion);
+        messageWithoutRegion.Should().Contain("Manila, PH (AP-Southeast)");
+        messageWithoutRegion.Should().NotContain("Unknown");
+        NotifyIconWrapper.FormatServerLocationSummary(withoutRegion, includeRegionDetail: true)
+            .Should().Be("Manila, PH (AP-Southeast)");
+
+        FlagImageService.ResolveIsoCode("Philippines").Should().Be("PH");
+        BaBaBooeyStrap.Integrations.Window.RunningInstanceTracker.NormalizeServerCode("Philippines").Should().Be("PH");
+    }
+
     private sealed class StubAuthService : IRobloxAuthService
     {
         public Task<AuthenticatedUser> GetAuthenticatedUserAsync(string cookie, CancellationToken ct = default) =>

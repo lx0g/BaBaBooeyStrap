@@ -239,6 +239,204 @@ public sealed class RoValraServiceTests
         bad.Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task ResolveServerLocationAsync_PrefersRoValraOverIpInfo_ForPhilippinesServerMisclassifiedAsUs()
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("apis.rovalra.com/v1/geolocation?ip=128.116.88.10")
+            .RespondWithJson(new
+            {
+                status = "success",
+                ip_address = "128.116.88.10",
+                location = new
+                {
+                    city = "Manila",
+                    region = "Metro Manila",
+                    country_code = "PH",
+                    country_name = "Philippines",
+                    latitude = 14.5995,
+                    longitude = 120.9842
+                }
+            });
+        handler.WhenGet("ipinfo.io/128.116.88.10/json")
+            .RespondWithJson(new
+            {
+                ip = "128.116.88.10",
+                city = "San Mateo",
+                region = "California",
+                country = "US",
+                loc = "37.5630,-122.3255"
+            });
+
+        using var http = handler.ToHttpClient();
+        using var service = new RoValraService(http, clientLatitude: 25.0330, clientLongitude: 121.5654); // Taipei -> Manila
+
+        var result = await service.ResolveServerLocationAsync("128.116.88.10");
+
+        result.Should().NotBeNull();
+        result!.City.Should().Be("Manila");
+        result.Region.Should().Be("Metro Manila");
+        result.Country.Should().Be("PH");
+        result.RegionCode.Should().Be("AP-Southeast");
+        result.Latitude.Should().BeApproximately(14.5995, 0.001);
+        result.Longitude.Should().BeApproximately(120.9842, 0.001);
+        result.EstimatedPingMs.Should().BeInRange(20, 30);
+        RoValraService.FormatLocationBadge(result).Should().Be("🇵🇭 Manila");
+        handler.RecordedRequests.Should().NotContain(r => r.RequestUri!.AbsoluteUri.Contains("ipinfo.io", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task ResolveServerLocationAsync_PartialRoValraPhilippines_DoesNotMergeMismatchedIpInfoUsData()
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("apis.rovalra.com/v1/geolocation?ip=128.116.88.11")
+            .RespondWithJson(new
+            {
+                status = "success",
+                location = new
+                {
+                    city = "",
+                    region = "Metro Manila",
+                    country_name = "Philippines"
+                }
+            });
+        handler.WhenGet("ipinfo.io/128.116.88.11/json")
+            .RespondWithJson(new
+            {
+                ip = "128.116.88.11",
+                city = "San Mateo",
+                region = "California",
+                country = "US",
+                loc = "37.5630,-122.3255"
+            });
+
+        using var http = handler.ToHttpClient();
+        using var service = new RoValraService(http);
+
+        var result = await service.ResolveServerLocationAsync("128.116.88.11");
+
+        result.Should().NotBeNull();
+        result!.Country.Should().Be("PH");
+        result.Region.Should().Be("Metro Manila");
+        result.RegionCode.Should().Be("AP-Southeast");
+        result.City.Should().Be("Unknown");
+        result.Latitude.Should().Be(0);
+        result.Longitude.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ResolveServerLocationAsync_RoValraNonSuccessStatus_FallsBackToIpInfo()
+    {
+        var handler = new MockHttpMessageHandler();
+        handler.WhenGet("apis.rovalra.com/v1/geolocation?ip=128.116.88.12")
+            .RespondWithJson(new
+            {
+                status = "error",
+                message = "No match found in Roblox IP range."
+            });
+        handler.WhenGet("ipinfo.io/128.116.88.12/json")
+            .RespondWithJson(new
+            {
+                ip = "128.116.88.12",
+                city = "Singapore",
+                region = "Singapore",
+                country = "SG",
+                loc = "1.3521,103.8198"
+            });
+
+        using var http = handler.ToHttpClient();
+        using var service = new RoValraService(http);
+
+        var result = await service.ResolveServerLocationAsync("128.116.88.12");
+
+        result.Should().NotBeNull();
+        result!.Country.Should().Be("SG");
+        result.City.Should().Be("Singapore");
+        result.RegionCode.Should().Be("AP-Southeast");
+    }
+
+    [Fact]
+    public void NormalizeCountryToIso_And_ResolveRegionCode_SupportPhilippinesAndGlobalCountries()
+    {
+        RoValraService.NormalizeCountryToIso("Philippines").Should().Be("PH");
+        RoValraService.NormalizeCountryToIso("PH").Should().Be("PH");
+        RoValraService.NormalizeCountryToIso("PHL").Should().Be("PH");
+        RoValraService.NormalizeCountryToIso("Indonesia").Should().Be("ID");
+        RoValraService.NormalizeCountryToIso("Thailand").Should().Be("TH");
+        RoValraService.NormalizeCountryToIso("Malaysia").Should().Be("MY");
+        RoValraService.NormalizeCountryToIso("Vietnam").Should().Be("VN");
+        RoValraService.NormalizeCountryToIso("UK").Should().Be("GB");
+        RoValraService.NormalizeCountryToIso("??").Should().BeEmpty();
+
+        RoValraService.ResolveRegionCode("Philippines", "Metro Manila").Should().Be("AP-Southeast");
+        RoValraService.ResolveRegionCode("??", "").Should().Be("Unknown");
+        RoValraService.FormatFlagEmoji("PH").Should().Be("🇵🇭");
+    }
+
+    [Fact]
+    public async Task PhilippinesDatacenter_SupportedByMatchmakingAndServerBrowser()
+    {
+        // 1) Better matchmaking selects PH datacenter for nearby client (even with country_name + latitude/longitude schema)
+        var matchmakingHandler = new MockHttpMessageHandler();
+        matchmakingHandler.WhenGet("apis.rovalra.com/v1/datacenters/list")
+            .RespondWithJson(new object[]
+            {
+                new { location = new { country = "US", latLong = new[] { 37.7749, -122.4194 } } },
+                new { location = new { country_name = "Philippines", latitude = 14.5995, longitude = 120.9842 } }
+            });
+        matchmakingHandler.WhenGet("apis.rovalra.com/v1/servers/region?place_id=1818&region=PH")
+            .RespondWithJson(new { servers = new[] { new { server_id = "srv-ph-1" } } });
+        matchmakingHandler.WhenGet("apis.rovalra.com/v1/servers/region?place_id=1818&region=US")
+            .RespondWithJson(new { servers = Array.Empty<object>() });
+        matchmakingHandler.WhenGet("games.roblox.com/v1/games/1818/servers/0")
+            .RespondWithJson(new { data = new[] { new { id = "srv-ph-1", playing = 2, maxPlayers = 10 } } });
+
+        using (var http = matchmakingHandler.ToHttpClient())
+        using (var service = new RoValraService(http, clientLatitude: 14.60, clientLongitude: 120.98))
+        {
+            (await service.GetBetterMatchmakingServerIdAsync(1818)).Should().Be("srv-ph-1");
+        }
+
+        // 2) Server browser tags PH when PH is beyond the 12th datacenter entry
+        var manyDcHandler = new MockHttpMessageHandler();
+        var manyCenters = new[]
+        {
+            "US", "SG", "JP", "GB", "DE", "NL", "FR", "AU", "HK", "KR", "BR", "IN", "CA", "PH"
+        }.Select((c, i) => new { location = new { country = c, latLong = new[] { 10.0 + i, 20.0 + i } } }).ToArray();
+        manyDcHandler.WhenGet("apis.rovalra.com/v1/datacenters/list").RespondWithJson(manyCenters);
+        manyDcHandler.WhenGet("apis.rovalra.com/v1/servers/region?place_id=1818&region=PH")
+            .RespondWithJson(new { servers = new[] { new { server_id = "srv-ph-14" } } });
+        manyDcHandler.WhenGet("games.roblox.com/v1/games/1818/servers/0")
+            .RespondWithJson(new { data = new[] { new { id = "srv-ph-14", playing = 1, maxPlayers = 10, ping = 32 } } });
+
+        using (var http = manyDcHandler.ToHttpClient())
+        using (var service = new RoValraService(http, clientLatitude: 0.0, clientLongitude: 0.0))
+        {
+            var page = await service.BrowsePublicServersAsync(1818, new ServerBrowserQuery(EnrichRegions: true));
+            var server = page.Servers.Should().ContainSingle().Which;
+            server.CountryCode.Should().Be("PH");
+            server.RegionCode.Should().Be("AP-Southeast");
+        }
+
+        // 3) Server browser fallback to BrowserHubCountries includes PH when ipinfo.io/json and datacenters/list fail
+        var fallbackHandler = new MockHttpMessageHandler();
+        fallbackHandler.WhenGet("ipinfo.io/json").RespondWithStatus(HttpStatusCode.ServiceUnavailable);
+        fallbackHandler.WhenGet("apis.rovalra.com/v1/datacenters/list").RespondWithStatus(HttpStatusCode.ServiceUnavailable);
+        fallbackHandler.WhenGet("apis.rovalra.com/v1/servers/region?place_id=1818&region=PH")
+            .RespondWithJson(new { servers = new[] { new { server_id = "srv-ph-hub" } } });
+        fallbackHandler.WhenGet("games.roblox.com/v1/games/1818/servers/0")
+            .RespondWithJson(new { data = new[] { new { id = "srv-ph-hub", playing = 2, maxPlayers = 10, ping = 29 } } });
+
+        using (var http = fallbackHandler.ToHttpClient())
+        using (var service = new RoValraService(http))
+        {
+            var page = await service.BrowsePublicServersAsync(1818, new ServerBrowserQuery(EnrichRegions: true));
+            var server = page.Servers.Should().ContainSingle().Which;
+            server.CountryCode.Should().Be("PH");
+            server.RegionCode.Should().Be("AP-Southeast");
+        }
+    }
+
     private sealed class StubPingProbe : IPingProbe
     {
         private readonly int? _result;
